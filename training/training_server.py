@@ -13,6 +13,7 @@
 # limitations under the License.
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import logging
@@ -1398,6 +1399,14 @@ class LatencyPredictor:
                         os.makedirs(os.path.dirname(path), exist_ok=True)
                         joblib.dump(gated, path)
                         logging.info(f"{name} ensemble model saved.")
+            else:
+                # The last retrain fell back to single models. Remove gated files left by an
+                # earlier retrain: prediction servers sync and serve them on file existence,
+                # so a stale gate would keep masking the freshly trained base models.
+                for path in (settings.TTFT_GATED_MODEL_PATH, settings.TPOT_GATED_MODEL_PATH):
+                    with contextlib.suppress(FileNotFoundError):
+                        os.remove(path)
+                        logging.info(f"Removed stale gated ensemble model {path}.")
 
         except Exception as e:
             logging.error(f"Error saving models: {e}", exc_info=True)
