@@ -138,3 +138,37 @@ def test_train_and_test_metrics_with_timestamped_samples(configured_settings):
     assert ql is not None
     assert coverage is not None
     assert violation is not None
+
+
+def test_fallback_to_single_models_removes_stale_gated_files(configured_settings):
+    """A retrain that cannot build the ensemble must not leave the previous gated files on disk.
+
+    Prediction servers sync and serve gated files on file existence, so stale files would keep
+    routing traffic through the old gate while the trainer serves freshly trained base models.
+    """
+    predictor = LatencyPredictor()
+
+    for i in range(6):
+        for sample in (_make_sample(i, waiting=0), _make_sample(i + 6, waiting=(i % 3) + 1)):
+            bucket_key = predictor._get_bucket_key(sample)
+            predictor.ttft_data_buckets[bucket_key].append(sample)
+            predictor.tpot_data_buckets[bucket_key].append(sample)
+    predictor.train()
+    assert predictor.ensemble_active is True
+    assert os.path.exists(ts.settings.TTFT_GATED_MODEL_PATH)
+    assert os.path.exists(ts.settings.TPOT_GATED_MODEL_PATH)
+
+    # After a flush, only idle traffic arrives, so the queued regime is too small to split on.
+    predictor.flush_training_data()
+    for i in range(6):
+        sample = _make_sample(i, waiting=0)
+        bucket_key = predictor._get_bucket_key(sample)
+        predictor.ttft_data_buckets[bucket_key].append(sample)
+        predictor.tpot_data_buckets[bucket_key].append(sample)
+    predictor.train()
+
+    assert predictor.ensemble_active is False
+    assert os.path.exists(ts.settings.TTFT_MODEL_PATH)
+    assert os.path.exists(ts.settings.TPOT_MODEL_PATH)
+    assert not os.path.exists(ts.settings.TTFT_GATED_MODEL_PATH)
+    assert not os.path.exists(ts.settings.TPOT_GATED_MODEL_PATH)

@@ -118,6 +118,9 @@ def _create_http_session() -> requests.Session:
     return session
 
 
+_GATED_MODEL_NAMES = ("ttft_gated", "tpot_gated")
+
+
 def _file_checksum(path: str) -> str | None:
     """Return MD5 hex digest of a file, or None if it doesn't exist."""
     if not os.path.exists(path):
@@ -161,6 +164,16 @@ class ModelSyncer:
             # Check server timestamp
             info_url = f"{settings.TRAINING_SERVER_URL}/model/{name}/info"
             r = self._http.get(info_url, timeout=settings.HTTP_TIMEOUT)
+            if r.status_code == 404 and name in _GATED_MODEL_NAMES:
+                # The training server removes its gated files when a retrain falls back
+                # to single models. Drop the local copy too so load_models() deactivates
+                # the ensemble instead of serving the stale gate indefinitely.
+                try:
+                    os.remove(dest)
+                except FileNotFoundError:
+                    return False
+                logging.info(f"Training server no longer has {name}; removed stale local copy {dest}")
+                return True
             if r.status_code != 200:
                 return False
             info = r.json()
