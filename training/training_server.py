@@ -90,6 +90,12 @@ class Settings:
     # top of an existing deployment, flush or regenerate models (and keep this flag in
     # sync with the prediction server). Set to "false" to disable.
     ENABLE_ENCODER_FEATURES: bool = os.getenv("LATENCY_ENABLE_ENCODER_FEATURES", "true").lower() == "true"
+    # Off by default. Adds the endpoint's recently measured decode speed
+    # (endpoint_decode_tokens_per_sec) as a TPOT feature, so endpoints that serve
+    # the same model at different speeds (GPU type, quantization, speculative
+    # decoding) get different predictions under the same load. 0 means unknown.
+    # Keep in sync with the prediction server; flush models when toggling.
+    ENABLE_ENDPOINT_SPEED_FEATURE: bool = os.getenv("LATENCY_ENABLE_ENDPOINT_SPEED_FEATURE", "false").lower() == "true"
 
     # Gated ensemble model paths (each wraps noqueue + queued sub-models)
     TTFT_GATED_MODEL_PATH: str = os.getenv("LATENCY_TTFT_GATED_MODEL_PATH", "/tmp/models/ttft_gated.joblib")
@@ -98,6 +104,13 @@ class Settings:
 
 settings = Settings()
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
+
+ENDPOINT_SPEED_COL = "endpoint_decode_tokens_per_sec"
+
+
+def _speed_cols() -> list[str]:
+    """TPOT columns added by LATENCY_ENABLE_ENDPOINT_SPEED_FEATURE (read at call time)."""
+    return [ENDPOINT_SPEED_COL] if settings.ENABLE_ENDPOINT_SPEED_FEATURE else []
 
 
 # Add this to your Pydantic models section
@@ -422,6 +435,10 @@ class LatencyPredictor:
                 df["decode_tokens_in_flight"] = 0
             tif_cols = ["prefill_tokens_in_flight", "decode_tokens_in_flight"]
 
+        if model_type == "tpot" and settings.ENABLE_ENDPOINT_SPEED_FEATURE:
+            if ENDPOINT_SPEED_COL not in df.columns:
+                df[ENDPOINT_SPEED_COL] = 0.0
+
         if model_type == "ttft":
             # Encoder columns (multimodal, TTFT-only): populate if present/enabled,
             # else zero-fill for safety. Gated so old models without these columns
@@ -458,6 +475,7 @@ class LatencyPredictor:
             feature_cols = (
                 ["is_queued", "kv_cache_percentage", "input_token_length", "num_request_waiting", "num_request_running"]
                 + tif_cols
+                + _speed_cols()
                 + ["num_tokens_generated", "pod_type_cat"]
             )
             return df[feature_cols]
@@ -622,6 +640,7 @@ class LatencyPredictor:
                         tpot_order = (
                             ["kv_cache_percentage", "input_token_length", "num_request_running"]
                             + _tif
+                            + _speed_cols()
                             + ["num_tokens_generated", "pod_type_cat"]
                         )
                     else:
@@ -634,6 +653,7 @@ class LatencyPredictor:
                                 "num_request_running",
                             ]
                             + _tif
+                            + _speed_cols()
                             + ["num_tokens_generated", "pod_type_cat"]
                         )
                     if list(features.columns) != tpot_order:
@@ -763,6 +783,7 @@ class LatencyPredictor:
                         "num_request_running",
                     ]
                     + _tif
+                    + _speed_cols()
                     + ["num_tokens_generated", "pod_type_cat"]
                 )
 
@@ -1154,6 +1175,7 @@ class LatencyPredictor:
                 features.setdefault("decode_tokens_in_flight", 0)
                 features.setdefault("encoder_matched_size", 0)
                 features.setdefault("encoder_input_size", 0)
+                features.setdefault(ENDPOINT_SPEED_COL, 0.0)
 
                 ttft_cols = [
                     "kv_cache_percentage",
@@ -1174,6 +1196,7 @@ class LatencyPredictor:
                     "prefill_tokens_in_flight",
                     "decode_tokens_in_flight",
                     "num_tokens_generated",
+                    ENDPOINT_SPEED_COL,
                 ]
                 # Create DataFrames for predictions
                 df_ttft = pd.DataFrame([{col: features[col] for col in ttft_cols}])
@@ -1800,6 +1823,9 @@ class TrainingEntry(BaseModel):
     decode_tokens_in_flight: int = Field(default=0, ge=0)
     encoder_matched_size: int = Field(default=0, ge=0, description="Encoder cache matched size (multimodal)")
     encoder_input_size: int = Field(default=0, ge=0, description="Encoder input size (multimodal)")
+    endpoint_decode_tokens_per_sec: float = Field(
+        default=0.0, ge=0.0, description="Endpoint's recently measured decode speed (tokens/s); 0 = unknown"
+    )
     timestamp: datetime = Field(default_factory=lambda: datetime.now(UTC))
 
 
@@ -1813,6 +1839,9 @@ class PredictionRequest(BaseModel):
     pod_type: str | None = Field(default="", description="Pod type: 'prefill', 'decode', or '' for monolithic")
     encoder_matched_size: int = Field(default=0, ge=0, description="Encoder cache matched size (multimodal)")
     encoder_input_size: int = Field(default=0, ge=0, description="Encoder input size (multimodal)")
+    endpoint_decode_tokens_per_sec: float = Field(
+        default=0.0, ge=0.0, description="Endpoint's recently measured decode speed (tokens/s); 0 = unknown"
+    )
 
 
 class PredictionResponse(BaseModel):

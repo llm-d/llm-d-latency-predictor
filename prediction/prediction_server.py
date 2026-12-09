@@ -93,6 +93,8 @@ class PredictSettings:
     # top of an existing deployment, flush or regenerate models (and keep this flag in
     # sync with the training server). Set to "false" to disable.
     ENABLE_ENCODER_FEATURES: bool = os.getenv("LATENCY_ENABLE_ENCODER_FEATURES", "true").lower() == "true"
+    # Off by default. Must match the training server's flag of the same name.
+    ENABLE_ENDPOINT_SPEED_FEATURE: bool = os.getenv("LATENCY_ENABLE_ENDPOINT_SPEED_FEATURE", "false").lower() == "true"
 
     # Gated ensemble model paths (each wraps noqueue + queued sub-models)
     LOCAL_TTFT_GATED_MODEL_PATH: str = os.getenv("LOCAL_TTFT_GATED_MODEL_PATH", "/local_models/ttft_gated.joblib")
@@ -101,6 +103,13 @@ class PredictSettings:
 
 settings = PredictSettings()
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
+
+ENDPOINT_SPEED_COL = "endpoint_decode_tokens_per_sec"
+
+
+def _speed_cols() -> list[str]:
+    """TPOT columns added by LATENCY_ENABLE_ENDPOINT_SPEED_FEATURE (read at call time)."""
+    return [ENDPOINT_SPEED_COL] if settings.ENABLE_ENDPOINT_SPEED_FEATURE else []
 
 
 def _create_http_session() -> requests.Session:
@@ -383,9 +392,12 @@ class LightweightPredictor:
             return df[feature_cols]
 
         else:  # tpot
+            if settings.ENABLE_ENDPOINT_SPEED_FEATURE and ENDPOINT_SPEED_COL not in df.columns:
+                df[ENDPOINT_SPEED_COL] = 0.0
             feature_cols = (
                 ["is_queued", "kv_cache_percentage", "input_token_length", "num_request_waiting", "num_request_running"]
                 + _tif
+                + _speed_cols()
                 + ["num_tokens_generated", "pod_type_cat"]
             )
             return df[feature_cols]
@@ -590,6 +602,8 @@ class LightweightPredictor:
                 "num_request_running": features["num_request_running"],
                 "num_tokens_generated": features["num_tokens_generated"],
             }
+            if settings.ENABLE_ENDPOINT_SPEED_FEATURE:
+                tpot_raw_data[ENDPOINT_SPEED_COL] = features.get(ENDPOINT_SPEED_COL, 0.0)
 
             if queue_regime is not None:
                 df_ttft_raw = pd.DataFrame([ttft_raw_data])
@@ -683,6 +697,8 @@ class LightweightPredictor:
                     "num_request_running": features["num_request_running"],
                     "num_tokens_generated": features["num_tokens_generated"],
                 }
+                if settings.ENABLE_ENDPOINT_SPEED_FEATURE:
+                    tpot_entry[ENDPOINT_SPEED_COL] = features.get(ENDPOINT_SPEED_COL, 0.0)
                 if "pod_type" in features:
                     tpot_entry["pod_type"] = features["pod_type"]
                 tpot_raw_data.append(tpot_entry)
@@ -815,6 +831,10 @@ class LightweightPredictor:
                 df_ttft_raw["decode_tokens_in_flight"] = dti
                 df_tpot_raw["prefill_tokens_in_flight"] = pti
                 df_tpot_raw["decode_tokens_in_flight"] = dti
+            if settings.ENABLE_ENDPOINT_SPEED_FEATURE:
+                df_tpot_raw[ENDPOINT_SPEED_COL] = np.fromiter(
+                    (r.endpoint_decode_tokens_per_sec for r in reqs), dtype=np.float64, count=n
+                )
 
             # Conditionally add pod_type column (only if any request uses it).
             if any(r.pod_type for r in reqs):
@@ -907,6 +927,9 @@ class PredictionRequest(BaseModel):
     decode_tokens_in_flight: int = Field(default=0, ge=0)
     encoder_matched_size: int = Field(default=0, ge=0, description="Encoder cache matched size (multimodal)")
     encoder_input_size: int = Field(default=0, ge=0, description="Encoder input size (multimodal)")
+    endpoint_decode_tokens_per_sec: float = Field(
+        default=0.0, ge=0.0, description="Endpoint's recently measured decode speed (tokens/s); 0 = unknown"
+    )
 
 
 class PredictionResponse(BaseModel):
