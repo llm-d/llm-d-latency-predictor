@@ -1,0 +1,199 @@
+# Shared release implementation. Tagged publishing and dry-run rehearsal use
+# the same three-image build graph; dry_run disables every publishing side effect.
+
+name: Reusable release
+
+on:
+  workflow_call:
+    inputs:
+      repository:
+        description: 'Repository containing the source commit'
+        required: false
+        default: 'llm-d/llm-d-latency-predictor'
+        type: string
+      version:
+        description: 'Release version'
+        required: true
+        type: string
+      source_sha:
+        description: 'Exact source SHA to build'
+        required: true
+        type: string
+      plan_sha256:
+        description: 'SHA-256 identity of the immutable release plan'
+        required: false
+        default: ''
+        type: string
+      dry_run:
+        description: 'Build and verify without publishing'
+        required: true
+        type: boolean
+
+jobs:
+  validate:
+    name: Validate release source
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate contract inputs
+        env:
+          REPOSITORY: ${{ inputs.repository }}
+          CALLER_REPOSITORY: ${{ github.repository }}
+          VERSION: ${{ inputs.version }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          PLAN_SHA256: ${{ inputs.plan_sha256 }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          if [[ "$REPOSITORY" != 'llm-d/llm-d-latency-predictor' && "$REPOSITORY" != "$CALLER_REPOSITORY" ]]; then
+            echo '::error::repository must be llm-d/llm-d-latency-predictor or the caller repository'
+            exit 1
+          fi
+          if [[ "$DRY_RUN" != 'true' && "$REPOSITORY" != "$CALLER_REPOSITORY" ]]; then
+            echo '::error::publishing is only allowed from the repository being released'
+            exit 1
+          fi
+          if [[ ! "$VERSION" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.[1-9][0-9]*)?$ ]]; then
+            echo '::error::version must match vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-rc.N'
+            exit 1
+          fi
+          if [[ ! "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo '::error::source_sha must be a lowercase, full 40-character Git SHA'
+            exit 1
+          fi
+          if [[ "$DRY_RUN" == 'true' && ! "$PLAN_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo '::error::a dry run requires a lowercase, 64-character plan SHA-256'
+            exit 1
+          fi
+
+      - name: Checkout exact source
+        uses: actions/checkout@v6
+        with:
+          repository: ${{ inputs.repository }}
+          ref: ${{ inputs.source_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify source identity and lineage
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          actual_sha=$(git rev-parse HEAD)
+          if [[ "$actual_sha" != "$SOURCE_SHA" ]]; then
+            echo "::error::Checked out ${actual_sha}, expected ${SOURCE_SHA}"
+            exit 1
+          fi
+          git fetch --no-tags origin '+refs/heads/main:refs/remotes/origin/main'
+          if ! git merge-base --is-ancestor "$SOURCE_SHA" origin/main; then
+            if [[ "$DRY_RUN" == 'true' ]]; then
+              echo '::warning::Source is not yet on main; allowed for a non-publishing rehearsal only.'
+            else
+              echo '::error::A published release must be reachable from main.'
+              exit 1
+            fi
+          fi
+
+  build-images-dry-run:
+    name: Build release images without publishing
+    if: ${{ inputs.dry_run }}
+    needs: validate
+    permissions:
+      contents: read
+      packages: read
+    uses: ./.github/workflows/build-image.yaml
+    with:
+      ref: ${{ inputs.source_sha }}
+      force_build: true
+      release_version: ${{ inputs.version }}
+      dry_run: true
+    secrets: inherit
+
+  build-images-publish:
+    name: Build and publish release images
+    if: ${{ !inputs.dry_run }}
+    needs: validate
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/build-image.yaml
+    with:
+      ref: ${{ inputs.source_sha }}
+      force_build: true
+      release_version: ${{ inputs.version }}
+      dry_run: false
+    secrets: inherit
+
+  scan-published-images:
+    name: Scan published images
+    if: ${{ !inputs.dry_run }}
+    needs: build-images-publish
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - ${{ needs.build-images-publish.outputs.prediction_image }}
+          - ${{ needs.build-images-publish.outputs.training_image }}
+          - ${{ needs.build-images-publish.outputs.test_image }}
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.source_sha }}
+          persist-credentials: false
+
+      - name: Trivy security scan
+        uses: ./.github/actions/trivy-scan
+        with:
+          image: ${{ matrix.image }}
+
+  evidence:
+    name: Package rehearsal evidence
+    if: ${{ inputs.dry_run }}
+    needs: build-images-dry-run
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout exact source
+        uses: actions/checkout@v6
+        with:
+          repository: ${{ inputs.repository }}
+          ref: ${{ inputs.source_sha }}
+          persist-credentials: false
+
+      - name: Generate machine-readable release evidence
+        env:
+          PREDICTION_DIGEST: ${{ needs.build-images-dry-run.outputs.prediction_digest }}
+          TRAINING_DIGEST: ${{ needs.build-images-dry-run.outputs.training_digest }}
+          TEST_DIGEST: ${{ needs.build-images-dry-run.outputs.test_digest }}
+          WORKFLOW_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 scripts/generate_release_evidence.py \
+            --repository '${{ inputs.repository }}' \
+            --version '${{ inputs.version }}' \
+            --source-sha '${{ inputs.source_sha }}' \
+            --plan-sha256 '${{ inputs.plan_sha256 }}' \
+            --workflow-run-url "$WORKFLOW_RUN_URL" \
+            --prediction-digest "$PREDICTION_DIGEST" \
+            --training-digest "$TRAINING_DIGEST" \
+            --test-digest "$TEST_DIGEST" \
+            --requirements requirements.txt \
+            --output release/release-evidence.json
+
+      - name: Upload rehearsal bundle
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-rehearsal-${{ inputs.version }}
+          path: release/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Summarize rehearsal
+        run: |
+          {
+            echo '## Latency Predictor release rehearsal'
+            echo
+            echo '- Source: exact planned SHA'
+            echo '- Result: prediction, training, and test images built'
+            echo '- Publishing: disabled (no registry login or image push)'
+          } >> "$GITHUB_STEP_SUMMARY"
