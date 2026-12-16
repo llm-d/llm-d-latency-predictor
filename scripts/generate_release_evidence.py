@@ -4,13 +4,12 @@
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timezone
 import hashlib
 import json
-from pathlib import Path
 import re
+from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
-
 
 VERSION_PATTERN = re.compile(
     r"^v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
@@ -90,12 +89,8 @@ def generate_evidence(
         "mode": "dry-run",
         "published": False,
         "workflow_run_url": workflow_run_url,
-        "generated_at": datetime.now(timezone.utc).isoformat(),
-        "evidence_status": (
-            "complete"
-            if all(artifact["digest"] is not None for artifact in artifacts)
-            else "partial"
-        ),
+        "generated_at": datetime.now(UTC).isoformat(),
+        "evidence_status": ("complete" if all(artifact["digest"] is not None for artifact in artifacts) else "partial"),
         "artifacts": artifacts,
         "dependencies": {
             "format": "pip-requirements",

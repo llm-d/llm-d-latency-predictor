@@ -3,9 +3,9 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 import tempfile
 import unittest
+from pathlib import Path
 
 from generate_release_evidence import EvidenceError, generate_evidence
 
@@ -25,9 +25,7 @@ class ReleaseEvidenceTest(unittest.TestCase):
             version="v1.2.3-rc.1",
             source_sha="a" * 40,
             plan_sha256="b" * 64,
-            workflow_run_url=(
-                "https://github.com/llm-d/llm-d-latency-predictor/actions/runs/1"
-            ),
+            workflow_run_url=("https://github.com/llm-d/llm-d-latency-predictor/actions/runs/1"),
             digests=digests or {},
             requirements=self.requirements,
         )
@@ -50,9 +48,7 @@ class ReleaseEvidenceTest(unittest.TestCase):
         evidence = self.generate()
 
         self.assertEqual(evidence["evidence_status"], "partial")
-        self.assertTrue(
-            all(artifact["digest"] is None for artifact in evidence["artifacts"])
-        )
+        self.assertTrue(all(artifact["digest"] is None for artifact in evidence["artifacts"]))
 
     def test_invalid_digest_is_rejected(self):
         with self.assertRaisesRegex(EvidenceError, "invalid digest"):
