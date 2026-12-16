@@ -54,7 +54,9 @@ jobs:
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
     permissions:
       contents: read
-      packages: read
+      # Reusable workflows cannot elevate the caller's permission ceiling. The
+      # executing dry-run build job explicitly downgrades this scope to read.
+      packages: write
     uses: ./.github/workflows/reusable-release.yml
     with:
       repository: ${{ github.repository }}
