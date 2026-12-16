@@ -92,8 +92,24 @@ jobs:
             fi
           fi
 
-  build-images:
-    name: Build release images
+  build-images-dry-run:
+    name: Build release images without publishing
+    if: ${{ inputs.dry_run }}
+    needs: validate
+    permissions:
+      contents: read
+      packages: read
+    uses: ./.github/workflows/build-image.yaml
+    with:
+      ref: ${{ inputs.source_sha }}
+      force_build: true
+      release_version: ${{ inputs.version }}
+      dry_run: true
+    secrets: inherit
+
+  build-images-publish:
+    name: Build and publish release images
+    if: ${{ !inputs.dry_run }}
     needs: validate
     permissions:
       contents: read
@@ -103,21 +119,21 @@ jobs:
       ref: ${{ inputs.source_sha }}
       force_build: true
       release_version: ${{ inputs.version }}
-      dry_run: ${{ inputs.dry_run }}
+      dry_run: false
     secrets: inherit
 
   scan-published-images:
     name: Scan published images
     if: ${{ !inputs.dry_run }}
-    needs: build-images
+    needs: build-images-publish
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         image:
-          - ${{ needs.build-images.outputs.prediction_image }}
-          - ${{ needs.build-images.outputs.training_image }}
-          - ${{ needs.build-images.outputs.test_image }}
+          - ${{ needs.build-images-publish.outputs.prediction_image }}
+          - ${{ needs.build-images-publish.outputs.training_image }}
+          - ${{ needs.build-images-publish.outputs.test_image }}
     steps:
       - name: Checkout source
         uses: actions/checkout@v6
@@ -133,7 +149,7 @@ jobs:
   evidence:
     name: Package rehearsal evidence
     if: ${{ inputs.dry_run }}
-    needs: build-images
+    needs: build-images-dry-run
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -147,9 +163,9 @@ jobs:
 
       - name: Generate machine-readable release evidence
         env:
-          PREDICTION_DIGEST: ${{ needs.build-images.outputs.prediction_digest }}
-          TRAINING_DIGEST: ${{ needs.build-images.outputs.training_digest }}
-          TEST_DIGEST: ${{ needs.build-images.outputs.test_digest }}
+          PREDICTION_DIGEST: ${{ needs.build-images-dry-run.outputs.prediction_digest }}
+          TRAINING_DIGEST: ${{ needs.build-images-dry-run.outputs.training_digest }}
+          TEST_DIGEST: ${{ needs.build-images-dry-run.outputs.test_digest }}
           WORKFLOW_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           python3 scripts/generate_release_evidence.py \

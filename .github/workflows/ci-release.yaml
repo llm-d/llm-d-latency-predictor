@@ -54,6 +54,7 @@ jobs:
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
     permissions:
       contents: read
+      packages: read
     uses: ./.github/workflows/reusable-release.yml
     with:
       repository: ${{ github.repository }}

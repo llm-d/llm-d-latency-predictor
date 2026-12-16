@@ -42,17 +42,6 @@ on:
       test_digest:
         description: "Test image digest when Buildx reports one"
         value: ${{ jobs.build-test.outputs.digest }}
-  workflow_dispatch:
-    inputs:
-      force_build:
-        description: "Build all images regardless of change detection"
-        type: boolean
-        default: false
-
-permissions:
-  contents: read
-  packages: write
-
 env:
   REGISTRY: ghcr.io
   IMAGE_BASE: ghcr.io/llm-d/llm-d-latency-predictor
