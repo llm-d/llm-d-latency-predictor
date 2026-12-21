@@ -76,21 +76,15 @@ def prepare_features(df: pd.DataFrame, target: str, settings, prefix_buckets: in
 def raw_frames(rows: list[dict], settings, *, plain_prediction: bool = False) -> tuple[pd.DataFrame, pd.DataFrame]:
     frames = []
     for target in ("ttft", "tpot"):
-        frames.append(
-            pd.DataFrame(
-                [
-                    {
-                        field.name: (
-                            default_for(field)
-                            if plain_prediction and rules_for(field).feature_group == "tokens_in_flight"
-                            else row.get(field.name, default_for(field))
-                        )
-                        for field in raw_fields(target, settings)
-                    }
-                    for row in rows
-                ]
-            )
-        )
+        columns = {}
+        for field in raw_fields(target, settings):
+            name = field.name
+            default = default_for(field)
+            if plain_prediction and rules_for(field).feature_group == "tokens_in_flight":
+                columns[name] = [default] * len(rows)
+            else:
+                columns[name] = [row.get(name, default) for row in rows]
+        frames.append(pd.DataFrame(columns, copy=False))
     return tuple(frames)
 
 
@@ -112,21 +106,18 @@ def raw_frames_fast(requests: list, settings) -> tuple[pd.DataFrame, pd.DataFram
 def training_frame(rows: list[dict], target: str, settings) -> pd.DataFrame:
     fields = raw_fields(target, settings)
     label = f"actual_{target}_ms"
-    clean = [
-        {
-            **{
-                field.name: row.get(field.name, None if rules_for(field).required else default_for(field))
-                for field in fields
-            },
-            label: row.get(label),
-        }
-        for row in rows
-    ]
-    frame = pd.DataFrame(clean, columns=[field.name for field in fields] + [label])
+    # Resolve descriptor rules once per column. Project before constructing
+    # the frame so timestamps and unrelated nullable labels stay out of pandas.
+    columns = {}
+    defaults = {}
     for field in fields:
+        name = field.name
         if not rules_for(field).required:
-            frame[field.name] = frame[field.name].fillna(default_for(field))
-    return frame.dropna()
+            defaults[name] = default_for(field)
+        default = defaults.get(name)
+        columns[name] = [row.get(name, default) for row in rows]
+    columns[label] = [row.get(label) for row in rows]
+    return pd.DataFrame(columns).fillna(defaults).dropna()
 
 
 def align_features(frame: pd.DataFrame, model, scaler=None) -> pd.DataFrame:
