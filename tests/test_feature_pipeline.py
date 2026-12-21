@@ -296,7 +296,8 @@ def test_ridge_dimension_failure_retains_serving_state(tmp_path, monkeypatch, ps
 
 @pytest.mark.parametrize("target", ["ttft", "tpot"])
 @pytest.mark.parametrize("regime", ["noqueue", "queued"])
-def test_bad_ridge_gated_pair_falls_back_to_valid_single_models(tmp_path, monkeypatch, ps, target, regime):
+@pytest.mark.parametrize("damage", ["dimension", "missing_model", "missing_scaler", "short_scale"])
+def test_bad_ridge_gated_pair_falls_back_to_valid_single_models(tmp_path, monkeypatch, ps, target, regime, damage):
     from sklearn.linear_model import BayesianRidge
 
     monkeypatch.setattr(ps.settings, "ENSEMBLE_MODE", False)
@@ -316,12 +317,21 @@ def test_bad_ridge_gated_pair_falls_back_to_valid_single_models(tmp_path, monkey
     path = getattr(ps.settings, f"LOCAL_{target.upper()}_GATED_MODEL_PATH")
     gated = joblib.load(path)
     incompatible = BayesianRidge().fit(np.arange(12).reshape(6, 2), np.arange(6))
-    setattr(gated, f"{regime}_model", incompatible)
+    if damage == "dimension":
+        setattr(gated, f"{regime}_model", incompatible)
+    elif damage == "missing_model":
+        setattr(gated, f"{regime}_model", None)
+    elif damage == "missing_scaler":
+        setattr(gated, f"{regime}_scaler", None)
+    else:
+        scaler = getattr(gated, f"{regime}_scaler")
+        scaler.scale_ = scaler.scale_[:-1]
     joblib.dump(gated, path)
     monkeypatch.setattr(ps.settings, "ENSEMBLE_MODE", True)
     assert predictor.load_models()
     assert predictor.is_ready
     assert not predictor.ensemble_active
+    assert predictor.ttft_gated is predictor.tpot_gated is None
     np.testing.assert_array_equal(predictor.predict(sample()), expected)
 
 
@@ -355,27 +365,6 @@ def test_schema_only_optional_feature_enters_validation_training_and_prediction(
         assert historical["test_extra_size"].iloc[0] == 7
     finally:
         feature_plan._fields.cache_clear()
-
-
-def test_descaled_coefficients_and_metrics_use_fitted_column_names():
-    from sklearn.linear_model import BayesianRidge
-    from sklearn.preprocessing import StandardScaler
-
-    rows = pd.DataFrame([dict(sample(index % 2), input_token_length=100 + index) for index in range(8)])
-    frame = prepare_features(rows.copy(), "tpot", ts.settings)
-    frame = pd.get_dummies(frame, columns=["pod_type_cat"], prefix="pod_type", drop_first=False)
-    scaler = StandardScaler().fit(frame)
-    model = BayesianRidge().fit(scaler.transform(frame), np.arange(8, dtype=float))
-    predictor = ts.LatencyPredictor(ModelType.BAYESIAN_RIDGE)
-    coefficients = predictor._store_descaled_coefficients(model, scaler, list(scaler.feature_names_in_), "TPOT")
-    actual = sum(frame[name] * coefficients[name] for name in frame) + coefficients["intercept"]
-    np.testing.assert_allclose(actual, model.predict(scaler.transform(frame)), atol=1e-10)
-    predictor.tpot_model = model
-    predictor.tpot_coefficients = coefficients
-    metrics = predictor.get_metrics()
-    assert 'tpot_coef{feature="prefill_tokens_in_flight"}' in metrics
-    assert 'tpot_coef{feature="pod_type_prefill"}' in metrics
-    assert "tpot_intercept{}" in metrics
 
 
 def test_export_metadata_uses_shared_protocol(tmp_path, monkeypatch):

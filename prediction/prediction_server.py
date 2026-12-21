@@ -418,16 +418,20 @@ class LightweightPredictor:
                     new_tpot_gated = joblib.load(settings.LOCAL_TPOT_GATED_MODEL_PATH)
                     for target, gated in (("ttft", new_ttft_gated), ("tpot", new_tpot_gated)):
                         for regime in ("noqueue", "queued"):
+                            scaler = getattr(gated, f"{regime}_scaler")
+                            if self.model_type == ModelType.BAYESIAN_RIDGE and scaler is None:
+                                raise ValueError(f"Missing {target} {regime} Ridge scaler")
                             validate_model_features(
                                 getattr(gated, f"{regime}_model"),
                                 target,
                                 settings,
-                                getattr(gated, f"{regime}_scaler"),
+                                scaler,
                                 noqueue=regime == "noqueue",
                             )
                     new_ensemble_active = True
                     logging.info("Gated ensemble models loaded successfully")
                 except Exception as e:
+                    new_ttft_gated = new_tpot_gated = None
                     logging.warning(f"Failed to load gated ensemble models, using single model: {e}")
 
             # Hold the lock only for the pointer swap — microseconds, not milliseconds.
