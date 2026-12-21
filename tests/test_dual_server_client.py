@@ -13,6 +13,7 @@
 # limitations under the License.
 import io
 import json
+import math
 import os
 import random
 import tarfile
@@ -25,6 +26,13 @@ import requests
 
 PREDICTION_URL = os.getenv("PREDICTION_SERVER_URL", "http://<PREDICTION_IP>:80")  # Update this
 TRAINING_URL = os.getenv("TRAINING_SERVER_URL", "http://<TRAINING_IP>:8080")  # Update this
+
+# These tests need live servers (see deploy/base/test/). Skip up front rather than
+# spending the readiness timeout polling placeholder URLs during unit-test runs.
+pytestmark = pytest.mark.skipif(
+    not (os.getenv("PREDICTION_SERVER_URL") and os.getenv("TRAINING_SERVER_URL")),
+    reason="requires live servers: set PREDICTION_SERVER_URL and TRAINING_SERVER_URL",
+)
 
 
 # Helper to wait until the servers are ready
@@ -1226,6 +1234,11 @@ def generate_random_training_payload():
     }
 
 
+def _within_coverage(actual, target, tolerance):
+    # Subtraction can round an inclusive boundary (e.g. 0.90 - 0.85) up.
+    return abs(actual - target) <= tolerance + math.ulp(1.0)
+
+
 def test_dual_server_quantile_regression_learns_distribution_stress():
     """
     Quantile regression should learn the q-quantile of a Gaussian residual model
@@ -1305,17 +1318,7 @@ def test_dual_server_quantile_regression_learns_distribution_stress():
         time.sleep(2)
     assert tr.status_code == 202, f"training submit failed: {tr.status_code}"
 
-    # 4) Wait for training to complete
-    time.sleep(30)
-    # 5) Sync models to prediction server
-    synced = False
-    for _ in range(10):
-        rr = requests.post(f"{PREDICTION_URL}/reload", timeout=20)
-        if rr.status_code == 200 and rr.json().get("is_ready"):
-            synced = True
-            break
-        time.sleep(3)
-    assert synced, "Failed to sync models"
+    _wait_for_retrain_and_reload()
 
     # 6) Build test set + expected quantiles
     kv_t = np.random.uniform(0.1, 0.9, size=TEST_N)
@@ -1381,10 +1384,10 @@ def test_dual_server_quantile_regression_learns_distribution_stress():
 
     # 11) Final assertions
     assert rel_accuracy >= 0.70, f"Only {rel_accuracy * 100:.1f}% within ±{int(REL_ERR_TOL * 100)}% (expected ≥70%)"
-    assert abs(ttft_cov - target_quantile) <= COVERAGE_TOL, (
+    assert _within_coverage(ttft_cov, target_quantile, COVERAGE_TOL), (
         f"TTFT coverage {ttft_cov:.3f} not within ±{COVERAGE_TOL} of {target_quantile:.3f}"
     )
-    assert abs(tpot_cov - target_quantile) <= COVERAGE_TOL, (
+    assert _within_coverage(tpot_cov, target_quantile, COVERAGE_TOL), (
         f"TPOT coverage {tpot_cov:.3f} not within ±{COVERAGE_TOL} of {target_quantile:.3f}"
     )
 
@@ -1392,34 +1395,28 @@ def test_dual_server_quantile_regression_learns_distribution_stress():
 _DEFAULT_MODEL_PREDICTION = 10.0  # _create_default_model trains on a single point with target=10.0
 
 
-def _wait_for_real_model(sizes_before: dict, max_wait_s: int = 120) -> bool:
-    """Poll training server until both ttft and tpot model files grow beyond sizes_before."""
-    deadline = time.time() + max_wait_s
-    while time.time() < deadline:
-        both_updated = True
-        for name, before in sizes_before.items():
-            r = requests.get(f"{TRAINING_URL}/model/{name}/info", timeout=10)
-            if r.status_code != 200:
-                both_updated = False
-                break
-            info = r.json()
-            if not (info.get("exists") and info.get("size_bytes", 0) > before):
-                both_updated = False
-                break
-        if both_updated:
-            return True
-        time.sleep(3)
-    return False
+def _wait_for_retrain_and_reload(max_wait_s: int = 120):
+    """Wait for publication after ingestion, including any active ensemble."""
 
+    def versions():
+        response = requests.get(f"{TRAINING_URL}/models/list", timeout=10)
+        response.raise_for_status()
+        return {name: info["last_modified"] for name, info in response.json()["models"].items() if info["exists"]}
 
-def _reload_prediction_server(max_attempts: int = 15) -> bool:
-    """Trigger reload and wait until is_ready=True."""
-    for _ in range(max_attempts):
-        rr = requests.post(f"{PREDICTION_URL}/reload", timeout=20)
-        if rr.status_code == 200 and rr.json().get("is_ready"):
-            return True
-        time.sleep(3)
-    return False
+    # A retrained model can shrink or retain its exact size (e.g. Ridge).
+    before = versions()
+    deadline = time.monotonic() + max_wait_s
+    while time.monotonic() < deadline:
+        time.sleep(1)
+        current = versions()
+        required = {"ttft", "tpot"}
+        if "ttft_gated" in current or "tpot_gated" in current:
+            required.update(("ttft_gated", "tpot_gated"))
+        if all(current.get(name) and current[name] != before.get(name) for name in required):
+            response = requests.post(f"{PREDICTION_URL}/reload", timeout=20)
+            if response.status_code == 200 and response.json().get("loaded") and response.json().get("is_ready"):
+                return
+    pytest.fail(f"No fresh model loaded within {max_wait_s}s (initial timestamps={before})")
 
 
 def test_tif_features_mean_learns_equation_stress():
@@ -1451,12 +1448,6 @@ def test_tif_features_mean_learns_equation_stress():
     assert s.status_code == 200
     if s.json().get("objective_type", "mean") != "mean":
         pytest.skip("Mean equation test not applicable for non-mean objective")
-
-    # Record current training server model sizes before submitting data
-    sizes_before = {}
-    for name in ("ttft", "tpot"):
-        info = requests.get(f"{TRAINING_URL}/model/{name}/info", timeout=10).json()
-        sizes_before[name] = info.get("size_bytes", 0)
 
     # Fixed baseline features so all 300 samples land in the same bucket
     KV, ITL, NRW, NRR, NTG, PCS = 0.5, 200, 3, 1, 5, 0.5
@@ -1503,16 +1494,7 @@ def test_tif_features_mean_learns_equation_stress():
     tr = requests.post(f"{TRAINING_URL}/add_training_data_bulk", json={"entries": entries}, timeout=60)
     assert tr.status_code == 202, f"Training submit failed: {tr.status_code}"
 
-    # Wait until training server saves both models larger than the default stubs
-    model_updated = _wait_for_real_model(sizes_before, max_wait_s=120)
-    if not model_updated:
-        pytest.skip(
-            f"Training server did not produce new models within 120s "
-            f"(initial sizes={sizes_before}). Check MIN_SAMPLES_FOR_RETRAIN and training interval."
-        )
-
-    # Sync the new model to the prediction server
-    assert _reload_prediction_server(), "Failed to reload prediction server after training"
+    _wait_for_retrain_and_reload()
 
     # Predict at 3 TIF levels; all other features fixed
     tif_levels = [0, 5_000, 10_000]
@@ -1542,10 +1524,7 @@ def test_tif_features_mean_learns_equation_stress():
 
     # If all predictions equal 10ms the default stub is still active despite the reload
     if all(abs(v - _DEFAULT_MODEL_PREDICTION) < 0.01 for v in ttft_vals + tpot_vals):
-        pytest.skip(
-            "Prediction server is still serving the 10ms default model stub after reload. "
-            "Models may not have synced yet."
-        )
+        pytest.fail("Prediction server is still serving the 10ms default model stub after reload.")
 
     assert ttft_vals[2] > ttft_vals[0], (
         f"TTFT must increase with prefill TIF: got {ttft_vals[0]:.2f}ms at TIF=0, {ttft_vals[2]:.2f}ms at TIF=10k"
@@ -1571,7 +1550,6 @@ def test_tif_features_quantile_learns_distribution_stress():
        target quantile (for each TIF bucket separately).
     """
     import numpy as np
-    from scipy.stats import norm
 
     RNG_SEED = 13
     np.random.seed(RNG_SEED)
@@ -1592,22 +1570,25 @@ def test_tif_features_quantile_learns_distribution_stress():
     if objective_type != "quantile":
         pytest.skip("Quantile distribution test not applicable for mean objective")
     target_quantile = float(status_data.get("quantile", 0.9))
-    norm.ppf(target_quantile)
 
     KV, ITL, NRW, NRR, NTG, PCS = 0.5, 200, 3, 1, 5, 0.5
 
     prefill_tif = np.random.randint(0, 10_001, size=TRAIN_N)
     decode_tif = np.random.randint(0, 3_001, size=TRAIN_N)
 
-    ttft_mu = 100.0 + ITL * 2.0 + NRW * 3.0 + NRR * 4.0 + KV * 50.0 + PCS * 30.0 + prefill_tif * TIF_COEFF_TTFT
-    tpot_mu = 10.0 + KV * 100.0 + ITL * 0.5 + NTG * 1.0 + NRR * 5.0 + decode_tif * TIF_COEFF_TPOT
+    # Each cache bucket retains only 500 rows by default. Stratify the
+    # 3,000 samples so training sees the full distribution, even in CI.
+    cache_levels = np.arange(1, 10) / 10
+    train_kv = np.resize(cache_levels, TRAIN_N)
+    ttft_mu = 100.0 + ITL * 2.0 + NRW * 3.0 + NRR * 4.0 + train_kv * 50.0 + PCS * 30.0 + prefill_tif * TIF_COEFF_TTFT
+    tpot_mu = 10.0 + train_kv * 100.0 + ITL * 0.5 + NTG * 1.0 + NRR * 5.0 + decode_tif * TIF_COEFF_TPOT
 
     ttft_y = np.maximum(1.0, ttft_mu + np.random.normal(0, TTFT_STD, TRAIN_N))
     tpot_y = np.maximum(1.0, tpot_mu + np.random.normal(0, TPOT_STD, TRAIN_N))
 
     entries = [
         {
-            "kv_cache_percentage": KV,
+            "kv_cache_percentage": float(train_kv[i]),
             "input_token_length": ITL,
             "num_request_waiting": NRW,
             "num_request_running": NRR,
@@ -1621,23 +1602,10 @@ def test_tif_features_quantile_learns_distribution_stress():
         for i in range(TRAIN_N)
     ]
 
-    # Record current model sizes before submitting
-    sizes_before = {}
-    for name in ("ttft", "tpot"):
-        info = requests.get(f"{TRAINING_URL}/model/{name}/info", timeout=10).json()
-        sizes_before[name] = info.get("size_bytes", 0)
-
     tr = requests.post(f"{TRAINING_URL}/add_training_data_bulk", json={"entries": entries}, timeout=60)
     assert tr.status_code == 202, f"Training submit failed: {tr.status_code}"
 
-    model_updated = _wait_for_real_model(sizes_before, max_wait_s=MAX_WAIT_S)
-    if not model_updated:
-        pytest.skip(
-            f"Training server did not produce new models within {MAX_WAIT_S}s "
-            f"(initial sizes={sizes_before}). Check MIN_SAMPLES_FOR_RETRAIN and training interval."
-        )
-
-    assert _reload_prediction_server(), "Failed to reload prediction server after training"
+    _wait_for_retrain_and_reload(MAX_WAIT_S)
 
     # --- Monotone check: 3 TIF levels, fixed other features ---
     tif_levels = [0, 5_000, 10_000]
@@ -1650,7 +1618,7 @@ def test_tif_features_quantile_learns_distribution_stress():
             "num_tokens_generated": NTG,
             "prefix_cache_score": PCS,
             "prefill_tokens_in_flight": tif,
-            "decode_tokens_in_flight": tif // 3,
+            "decode_tokens_in_flight": tif * 3 // 10,
         }
         for tif in tif_levels
     ]
@@ -1666,10 +1634,7 @@ def test_tif_features_quantile_learns_distribution_stress():
 
     all_mono = ttft_mono + tpot_mono
     if all(abs(v - _DEFAULT_MODEL_PREDICTION) < 0.01 for v in all_mono):
-        pytest.skip(
-            "Prediction server is still serving the 10ms default model stub after reload. "
-            "Models may not have synced yet."
-        )
+        pytest.fail("Prediction server is still serving the 10ms default model stub after reload.")
 
     assert ttft_mono[2] > ttft_mono[0], (
         f"TTFT quantile must increase with prefill TIF: {ttft_mono[0]:.2f} at TIF=0, {ttft_mono[2]:.2f} at TIF=10k"
@@ -1681,14 +1646,16 @@ def test_tif_features_quantile_learns_distribution_stress():
     # --- Coverage calibration: test at two TIF buckets (low / high) ---
     for bucket_label, tif_lo, tif_hi in [("low-TIF", 0, 2_000), ("high-TIF", 8_000, 10_000)]:
         pf_tif = np.random.randint(tif_lo, tif_hi + 1, size=TEST_N)
-        dc_tif = pf_tif // 3
+        # Decode training spans [0, 3000] and varies independently of prefill.
+        dc_tif = np.random.randint(tif_lo * 3 // 10, tif_hi * 3 // 10 + 1, size=TEST_N)
+        test_kv = np.resize(cache_levels, TEST_N)
 
-        ttft_mu_t = 100.0 + ITL * 2.0 + NRW * 3.0 + NRR * 4.0 + KV * 50.0 + PCS * 30.0 + pf_tif * TIF_COEFF_TTFT
-        tpot_mu_t = 10.0 + KV * 100.0 + ITL * 0.5 + NTG * 1.0 + NRR * 5.0 + dc_tif * TIF_COEFF_TPOT
+        ttft_mu_t = 100.0 + ITL * 2.0 + NRW * 3.0 + NRR * 4.0 + test_kv * 50.0 + PCS * 30.0 + pf_tif * TIF_COEFF_TTFT
+        tpot_mu_t = 10.0 + test_kv * 100.0 + ITL * 0.5 + NTG * 1.0 + NRR * 5.0 + dc_tif * TIF_COEFF_TPOT
 
         test_cases = [
             {
-                "kv_cache_percentage": KV,
+                "kv_cache_percentage": float(test_kv[i]),
                 "input_token_length": ITL,
                 "num_request_waiting": NRW,
                 "num_request_running": NRR,
@@ -1719,10 +1686,10 @@ def test_tif_features_quantile_learns_distribution_stress():
             f"(target {target_quantile:.3f} ± {COVERAGE_TOL})"
         )
 
-        assert abs(ttft_cov - target_quantile) <= COVERAGE_TOL, (
+        assert _within_coverage(ttft_cov, target_quantile, COVERAGE_TOL), (
             f"[{bucket_label}] TTFT coverage {ttft_cov:.3f} not within ±{COVERAGE_TOL} of {target_quantile:.3f}"
         )
-        assert abs(tpot_cov - target_quantile) <= COVERAGE_TOL, (
+        assert _within_coverage(tpot_cov, target_quantile, COVERAGE_TOL), (
             f"[{bucket_label}] TPOT coverage {tpot_cov:.3f} not within ±{COVERAGE_TOL} of {target_quantile:.3f}"
         )
 
