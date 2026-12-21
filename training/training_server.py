@@ -16,13 +16,17 @@ from __future__ import annotations
 import io
 import json
 import logging
-import os  # Added this import
+import os
 import random
+import shutil
 import tarfile
+import tempfile
 import threading
 import time
 from collections import deque
+from contextlib import contextmanager
 from datetime import UTC, datetime
+from pathlib import Path
 
 import joblib
 import numpy as np
@@ -34,6 +38,7 @@ from pydantic import BaseModel, Field
 from scipy.stats import norm
 from sklearn.linear_model import BayesianRidge
 from sklearn.preprocessing import StandardScaler
+from starlette.concurrency import run_in_threadpool
 
 try:
     import xgboost as xgb
@@ -214,6 +219,58 @@ def _get_model_paths():
         "ttft_gated": settings.TTFT_GATED_MODEL_PATH,
         "tpot_gated": settings.TPOT_GATED_MODEL_PATH,
     }
+
+
+@contextmanager
+def _staged_artifact(destination: Path):
+    """Publish one complete file by replacing it on the same filesystem."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=destination.parent) as directory:
+        staged = Path(directory) / destination.name
+        yield staged
+        staged.replace(destination)
+
+
+def _save_joblib(value, path: str):
+    with _staged_artifact(Path(path)) as staged:
+        joblib.dump(value, staged)
+
+
+def _save_json(value, path: Path):
+    with _staged_artifact(path) as staged:
+        with staged.open("w") as output:
+            json.dump(value, output, indent=2)
+
+
+def _export_path(model_path: str, suffix: str) -> Path:
+    path = Path(model_path)
+    return path.with_name(path.stem + suffix)
+
+
+def _export_tree_model(model, model_type, path: str):
+    if model_type == ModelType.XGBOOST:
+        trees = model.get_booster().get_dump(dump_format="json")
+        _save_json([json.loads(tree) for tree in trees], _export_path(path, "_trees.json"))
+    elif model_type == ModelType.LIGHTGBM:
+        with _staged_artifact(_export_path(path, "_lgb.txt")) as staged:
+            model.booster_.save_model(str(staged))
+        importances = dict(zip(model.booster_.feature_name(), model.feature_importances_.tolist(), strict=True))
+        _save_json(importances, _export_path(path, "_importances.json"))
+
+
+class ArtifactResponse(FileResponse):
+    """Keep FileResponse's stat, range handling and reads on the same version."""
+
+    async def __call__(self, scope, receive, send):
+        with tempfile.TemporaryDirectory() as directory:
+            snapshot = Path(directory) / Path(self.path).name
+            try:
+                os.link(self.path, snapshot)
+            except OSError:
+                # The model volume and the temporary directory may be on different devices.
+                await run_in_threadpool(shutil.copy2, self.path, snapshot)
+            self.path = snapshot
+            await super().__call__(scope, receive, send)
 
 
 class LatencyPredictor:
@@ -996,108 +1053,28 @@ class LatencyPredictor:
                     # log & continue on individual failures
                     logging.exception("Failed to add one sample in bulk ingestion")
 
-    # Update the _save_models_unlocked method to handle LightGBM model exports
     def _save_models_unlocked(self):
+        paths = _get_model_paths()
         try:
-            if self.ttft_model:
-                os.makedirs(os.path.dirname(settings.TTFT_MODEL_PATH), exist_ok=True)
-                joblib.dump(self.ttft_model, settings.TTFT_MODEL_PATH)
-                logging.info("TTFT model saved.")
-
-                # Save model-specific exports
-                if self.model_type == ModelType.XGBOOST:
+            for target in ("ttft", "tpot"):
+                model = getattr(self, f"{target}_model")
+                if model is not None:
+                    _save_joblib(model, paths[target])
                     try:
-                        booster = self.ttft_model.get_booster()
-                        raw_trees = booster.get_dump(dump_format="json")
-                        trees = [json.loads(t) for t in raw_trees]
+                        _export_tree_model(model, self.model_type, paths[target])
+                    except Exception:
+                        logging.exception("Error exporting %s %s", target, self.model_type)
+                scaler = getattr(self, f"{target}_scaler")
+                if self.model_type == ModelType.BAYESIAN_RIDGE and scaler is not None:
+                    _save_joblib(scaler, paths[f"{target}_scaler"])
 
-                        ttft_json_path = settings.TTFT_MODEL_PATH.replace(".joblib", "_trees.json")
-                        with open(ttft_json_path, "w") as f:
-                            json.dump(trees, f, indent=2)
-                        logging.info(f"TTFT XGBoost trees saved to {ttft_json_path}")
-                    except Exception as e:
-                        logging.error(f"Error saving TTFT XGBoost trees: {e}", exc_info=True)
-
-                elif self.model_type == ModelType.LIGHTGBM:
-                    try:
-                        # Save LightGBM model as text format
-                        ttft_txt_path = settings.TTFT_MODEL_PATH.replace(".joblib", "_lgb.txt")
-                        self.ttft_model.booster_.save_model(ttft_txt_path)
-
-                        # Save feature importances as JSON
-                        feature_names = self.ttft_model.booster_.feature_name()
-                        importances = dict(zip(feature_names, self.ttft_model.feature_importances_.tolist()))
-
-                        ttft_imp_path = settings.TTFT_MODEL_PATH.replace(".joblib", "_importances.json")
-                        with open(ttft_imp_path, "w") as f:
-                            json.dump(importances, f, indent=2)
-
-                        logging.info(f"TTFT LightGBM model saved to {ttft_txt_path}")
-                        logging.info(f"TTFT LightGBM importances saved to {ttft_imp_path}")
-                    except Exception as e:
-                        logging.error(f"Error saving TTFT LightGBM exports: {e}", exc_info=True)
-
-            if self.ttft_scaler and self.model_type == ModelType.BAYESIAN_RIDGE:
-                os.makedirs(os.path.dirname(settings.TTFT_SCALER_PATH), exist_ok=True)
-                joblib.dump(self.ttft_scaler, settings.TTFT_SCALER_PATH)
-                logging.info("TTFT scaler saved.")
-
-            if self.tpot_model:
-                os.makedirs(os.path.dirname(settings.TPOT_MODEL_PATH), exist_ok=True)
-                joblib.dump(self.tpot_model, settings.TPOT_MODEL_PATH)
-                logging.info("TPOT model saved.")
-
-                # Save model-specific exports
-                if self.model_type == ModelType.XGBOOST:
-                    try:
-                        booster = self.tpot_model.get_booster()
-                        raw_trees = booster.get_dump(dump_format="json")
-                        trees = [json.loads(t) for t in raw_trees]
-
-                        tpot_json_path = settings.TPOT_MODEL_PATH.replace(".joblib", "_trees.json")
-                        with open(tpot_json_path, "w") as f:
-                            json.dump(trees, f, indent=2)
-                        logging.info(f"TPOT XGBoost trees saved to {tpot_json_path}")
-                    except Exception as e:
-                        logging.error(f"Error saving TPOT XGBoost trees: {e}", exc_info=True)
-
-                elif self.model_type == ModelType.LIGHTGBM:
-                    try:
-                        # Save LightGBM model as text format
-                        tpot_txt_path = settings.TPOT_MODEL_PATH.replace(".joblib", "_lgb.txt")
-                        self.tpot_model.booster_.save_model(tpot_txt_path)
-
-                        # Save feature importances as JSON
-                        feature_names = self.tpot_model.booster_.feature_name()
-                        importances = dict(zip(feature_names, self.tpot_model.feature_importances_.tolist()))
-
-                        tpot_imp_path = settings.TPOT_MODEL_PATH.replace(".joblib", "_importances.json")
-                        with open(tpot_imp_path, "w") as f:
-                            json.dump(importances, f, indent=2)
-
-                        logging.info(f"TPOT LightGBM model saved to {tpot_txt_path}")
-                        logging.info(f"TPOT LightGBM importances saved to {tpot_imp_path}")
-                    except Exception as e:
-                        logging.error(f"Error saving TPOT LightGBM exports: {e}", exc_info=True)
-
-            if self.tpot_scaler and self.model_type == ModelType.BAYESIAN_RIDGE:
-                os.makedirs(os.path.dirname(settings.TPOT_SCALER_PATH), exist_ok=True)
-                joblib.dump(self.tpot_scaler, settings.TPOT_SCALER_PATH)
-                logging.info("TPOT scaler saved.")
-
-            # Save gated ensemble models (2 files instead of 8)
             if self.ensemble_active:
-                for gated, path, name in [
-                    (self.ttft_gated, settings.TTFT_GATED_MODEL_PATH, "TTFT gated"),
-                    (self.tpot_gated, settings.TPOT_GATED_MODEL_PATH, "TPOT gated"),
-                ]:
-                    if gated:
-                        os.makedirs(os.path.dirname(path), exist_ok=True)
-                        joblib.dump(gated, path)
-                        logging.info(f"{name} ensemble model saved.")
-
-        except Exception as e:
-            logging.error(f"Error saving models: {e}", exc_info=True)
+                for name in ("ttft_gated", "tpot_gated"):
+                    gated = getattr(self, name)
+                    if gated is not None:
+                        _save_joblib(gated, paths[name])
+        except Exception:
+            logging.exception("Error saving models")
 
     def flush_training_data(
         self, flush_training: bool = True, flush_test: bool = True, flush_metrics: bool = True, reason: str = None
@@ -1875,7 +1852,7 @@ async def download_model(model_name: str):
 
     # Return the file
     filename = f"{model_name}.joblib"
-    return FileResponse(model_path, media_type="application/octet-stream", filename=filename)
+    return ArtifactResponse(model_path, media_type="application/octet-stream", filename=filename)
 
 
 @app.get("/models/list")
@@ -1920,11 +1897,11 @@ async def ttft_lgb_txt():
     if not predictor.ttft_model:
         raise HTTPException(status_code=404, detail="TTFT model not available")
 
-    txt_path = settings.TTFT_MODEL_PATH.replace(".joblib", "_lgb.txt")
+    txt_path = _export_path(settings.TTFT_MODEL_PATH, "_lgb.txt")
     if not os.path.exists(txt_path):
         raise HTTPException(status_code=404, detail="TTFT LightGBM text model not found")
 
-    return FileResponse(txt_path, media_type="text/plain", filename="ttft_lgb_model.txt")
+    return ArtifactResponse(txt_path, media_type="text/plain", filename="ttft_lgb_model.txt")
 
 
 @app.get("/model/tpot/lgb/txt")
@@ -1938,11 +1915,11 @@ async def tpot_lgb_txt():
     if not predictor.tpot_model:
         raise HTTPException(status_code=404, detail="TPOT model not available")
 
-    txt_path = settings.TPOT_MODEL_PATH.replace(".joblib", "_lgb.txt")
+    txt_path = _export_path(settings.TPOT_MODEL_PATH, "_lgb.txt")
     if not os.path.exists(txt_path):
         raise HTTPException(status_code=404, detail="TPOT LightGBM text model not found")
 
-    return FileResponse(txt_path, media_type="text/plain", filename="tpot_lgb_model.txt")
+    return ArtifactResponse(txt_path, media_type="text/plain", filename="tpot_lgb_model.txt")
 
 
 @app.get("/model/ttft/lgb/importances")
@@ -1956,7 +1933,7 @@ async def ttft_lgb_importances():
     if not predictor.ttft_model:
         raise HTTPException(status_code=404, detail="TTFT model not available")
 
-    imp_path = settings.TTFT_MODEL_PATH.replace(".joblib", "_importances.json")
+    imp_path = _export_path(settings.TTFT_MODEL_PATH, "_importances.json")
     if not os.path.exists(imp_path):
         raise HTTPException(status_code=404, detail="TTFT LightGBM importances not found")
 
@@ -1977,7 +1954,7 @@ async def tpot_lgb_importances():
     if not predictor.tpot_model:
         raise HTTPException(status_code=404, detail="TPOT model not available")
 
-    imp_path = settings.TPOT_MODEL_PATH.replace(".joblib", "_importances.json")
+    imp_path = _export_path(settings.TPOT_MODEL_PATH, "_importances.json")
     if not os.path.exists(imp_path):
         raise HTTPException(status_code=404, detail="TPOT LightGBM importances not found")
 

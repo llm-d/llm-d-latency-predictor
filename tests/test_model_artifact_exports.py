@@ -87,5 +87,66 @@ def test_ridge_training_exports_fitted_column_names(tmp_path, monkeypatch):
         frame = pd.get_dummies(frame, columns=["pod_type_cat"], prefix="pod_type", drop_first=False)[names]
         exported = coefficients["intercept"] + sum(frame[name] * coefficients[name] for name in names)
         np.testing.assert_allclose(exported, model.predict(scaler.transform(frame)), atol=1e-10)
+        assert f"{target}_intercept{{}}" in metrics
         for name in names:
             assert f'{target}_coef{{feature="{name}"}} ' in metrics
+
+
+def test_failed_save_keeps_last_complete_artifact(tmp_path, monkeypatch):
+    path = tmp_path / "ttft.joblib"
+    monkeypatch.setattr(ts.settings, "TTFT_MODEL_PATH", str(path))
+    predictor = ts.LatencyPredictor(ModelType.XGBOOST)
+    predictor.ttft_model = {"version": 1}
+    ts.joblib.dump(predictor.ttft_model, path)
+
+    def interrupted_dump(value, filename):
+        with open(filename, "wb") as output:
+            output.write(b"partial")
+        raise OSError("interrupted write")
+
+    predictor.ttft_model = {"version": 2}
+    monkeypatch.setattr(ts.joblib, "dump", interrupted_dump)
+    predictor._save_models_unlocked()
+    assert ts.joblib.load(path) == {"version": 1}
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_download_keeps_one_version_after_headers(tmp_path, monkeypatch):
+    path = tmp_path / "ttft.joblib"
+    monkeypatch.setattr(ts.settings, "TTFT_MODEL_PATH", str(path))
+    path.write_bytes(b"first version")
+    events = []
+
+    async def send(event):
+        events.append(event)
+        if event["type"] == "http.response.start":
+            replacement = tmp_path / "new.joblib"
+            replacement.write_bytes(b"a longer second version")
+            replacement.replace(path)
+
+    async def download():
+        response = await ts.download_model("ttft")
+        await response({"type": "http", "method": "GET", "headers": []}, None, send)
+
+    asyncio.run(download())
+    data = b"".join(event.get("body", b"") for event in events)
+    assert int(dict(events[0]["headers"])[b"content-length"]) == len(data)
+    assert data == b"first version"
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_download_supports_ranges_on_separate_model_volume(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    path = tmp_path / "ttft.joblib"
+    monkeypatch.setattr(ts.settings, "TTFT_MODEL_PATH", str(path))
+    path.write_bytes(b"first version")
+
+    def different_filesystems(*args):
+        raise OSError("cross-device link")
+
+    monkeypatch.setattr(ts.os, "link", different_filesystems)
+    response = TestClient(ts.app).get("/model/ttft/download", headers={"Range": "bytes=1-4"})
+    assert response.status_code == 206
+    assert response.headers["content-range"] == "bytes 1-4/13"
+    assert response.content == b"irst"
