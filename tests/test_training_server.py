@@ -11,12 +11,17 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import json
 import os
 from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 import training.training_server as ts
+from common.protocol import latency_pb2 as pb
+from common.protocol.json_codec import from_dict, marshal
 from common.types import ObjectiveType
 from training.training_server import LatencyPredictor, TrainingEntry
 
@@ -46,6 +51,74 @@ def _make_sample(idx: int, waiting: int | None = None) -> dict:
         timestamp=datetime.now(UTC),
     )
     return entry.model_dump()
+
+
+@pytest.mark.parametrize("case", ["training_legacy", "training_ttft", "training_tpot"])
+def test_protocol_preserves_training_inputs(case):
+    wire = json.loads((Path(__file__).parent / "testdata/latency-wire.json").read_text())
+    payload = dict(wire[case])
+    payload.setdefault("timestamp", "2026-11-09T16:24:02Z")
+    before = TrainingEntry.model_validate(payload).model_dump()
+    message = from_dict(payload, pb.TrainingEntry())
+    after = TrainingEntry.model_validate_json(marshal(message)).model_dump()
+    assert before == after
+    assert "predicted_ttft_ms" not in after
+    assert "predicted_tpot_ms" not in after
+
+    predictor = LatencyPredictor()
+    for target in ("ttft", "tpot"):
+        expected = predictor._prepare_features_with_interaction(
+            ts.pd.DataFrame(predictor._drop_timestamp([before])), target
+        )
+        actual = predictor._prepare_features_with_interaction(
+            ts.pd.DataFrame(predictor._drop_timestamp([after])), target
+        )
+        ts.pd.testing.assert_frame_equal(expected, actual)
+
+
+def test_protocol_preserves_training_request_validation():
+    payload = {"actual_ttft_ms": 10, "actual_tpot_ms": 0}
+    message = from_dict(payload, pb.TrainingEntry())
+    with pytest.raises(ValidationError):
+        TrainingEntry.model_validate_json(marshal(message))
+
+
+def test_request_fields_come_from_schema():
+    from training.training_server import PredictionRequest
+
+    assert set(PredictionRequest.model_fields) == set(pb.Features.DESCRIPTOR.fields_by_name) - {
+        "prefill_tokens_in_flight",
+        "decode_tokens_in_flight",
+    }
+    assert set(TrainingEntry.model_fields) == set(pb.Features.DESCRIPTOR.fields_by_name) | {
+        "actual_ttft_ms",
+        "actual_tpot_ms",
+        "timestamp",
+    }
+
+
+def test_training_prediction_preserves_legacy_field_filter():
+    from common.protocol.models import request_model
+    from training.training_server import PredictionRequest
+
+    ServingRequest = request_model(pb.PredictionRequest, "ServingRequest", __name__)
+
+    row = dict(
+        kv_cache_percentage=0.4,
+        input_token_length=100,
+        num_request_waiting=0,
+        num_request_running=1,
+        num_tokens_generated=1,
+        prefix_cache_score=0.5,
+        prefill_tokens_in_flight=17,
+        decode_tokens_in_flight=23,
+    )
+    training_prediction = PredictionRequest(**row).model_dump()
+    assert "prefill_tokens_in_flight" not in training_prediction
+    assert "decode_tokens_in_flight" not in training_prediction
+    serving_prediction = ServingRequest(**row)
+    assert serving_prediction.prefill_tokens_in_flight == 17
+    assert serving_prediction.decode_tokens_in_flight == 23
 
 
 @pytest.fixture()
