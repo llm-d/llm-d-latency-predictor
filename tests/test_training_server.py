@@ -160,6 +160,19 @@ def test_mixed_historical_rows_are_filled_before_dropping_missing_data():
 
 
 @pytest.mark.parametrize("target", ["ttft", "tpot"])
+def test_training_preserves_null_pod_types_as_the_empty_category(target):
+    from common.feature_plan import training_frame
+
+    rows = [_make_sample(i) for i in range(3)]
+    rows[0]["pod_type"] = "prefill"
+    rows[1]["pod_type"] = None
+    rows[2].pop("pod_type")
+    frame = training_frame(rows, target, ts.settings)
+    assert frame["pod_type"].tolist() == ["prefill", "", ""]
+    assert frame[f"actual_{target}_ms"].tolist() == [row[f"actual_{target}_ms"] for row in rows]
+
+
+@pytest.mark.parametrize("target", ["ttft", "tpot"])
 def test_named_legacy_artifacts_accept_current_feature_plan(tmp_path, target):
     from types import SimpleNamespace
 
