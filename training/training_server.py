@@ -16,13 +16,17 @@ from __future__ import annotations
 import io
 import json
 import logging
-import os  # Added this import
+import os
 import random
+import shutil
 import tarfile
+import tempfile
 import threading
 import time
 from collections import deque
+from contextlib import contextmanager
 from datetime import UTC, datetime
+from pathlib import Path
 
 import joblib
 import numpy as np
@@ -34,6 +38,7 @@ from pydantic import BaseModel, Field
 from scipy.stats import norm
 from sklearn.linear_model import BayesianRidge
 from sklearn.preprocessing import StandardScaler
+from starlette.concurrency import run_in_threadpool
 
 try:
     import xgboost as xgb
@@ -53,6 +58,18 @@ except (ImportError, OSError) as e:
     lgb = None
     logging.warning("LightGBM not available: %s. Please install with: pip install lightgbm", e)
 
+from common.feature_plan import (
+    align_features,
+    feature_columns,
+    prepare_features,
+    raw_frames,
+    training_frame,
+    validate_model_features,
+)
+from common.protocol import latency_pb2 as pb
+from common.protocol.json_codec import from_dict, marshal
+from common.protocol.models import request_model
+from common.protocol.schema import required_numeric_fields
 from common.types import ModelType, ObjectiveType, QueueGatedModel, RandomDropDeque
 
 
@@ -85,10 +102,6 @@ class Settings:
     ENABLE_TOKEN_IN_FLIGHT_FEATURES: bool = (
         os.getenv("LATENCY_ENABLE_TOKEN_IN_FLIGHT_FEATURES", "true").lower() == "true"
     )
-    # On by default. NOTE: a model persisted before these columns existed will fail
-    # on feature-count mismatch until its first retrain, so when rolling this out on
-    # top of an existing deployment, flush or regenerate models (and keep this flag in
-    # sync with the prediction server). Set to "false" to disable.
     ENABLE_ENCODER_FEATURES: bool = os.getenv("LATENCY_ENABLE_ENCODER_FEATURES", "true").lower() == "true"
 
     # Gated ensemble model paths (each wraps noqueue + queued sub-models)
@@ -206,6 +219,58 @@ def _get_model_paths():
         "ttft_gated": settings.TTFT_GATED_MODEL_PATH,
         "tpot_gated": settings.TPOT_GATED_MODEL_PATH,
     }
+
+
+@contextmanager
+def _staged_artifact(destination: Path):
+    """Publish one complete file by replacing it on the same filesystem."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=destination.parent) as directory:
+        staged = Path(directory) / destination.name
+        yield staged
+        staged.replace(destination)
+
+
+def _save_joblib(value, path: str):
+    with _staged_artifact(Path(path)) as staged:
+        joblib.dump(value, staged)
+
+
+def _save_json(value, path: Path):
+    with _staged_artifact(path) as staged:
+        with staged.open("w") as output:
+            json.dump(value, output, indent=2)
+
+
+def _export_path(model_path: str, suffix: str) -> Path:
+    path = Path(model_path)
+    return path.with_name(path.stem + suffix)
+
+
+def _export_tree_model(model, model_type, path: str):
+    if model_type == ModelType.XGBOOST:
+        trees = model.get_booster().get_dump(dump_format="json")
+        _save_json([json.loads(tree) for tree in trees], _export_path(path, "_trees.json"))
+    elif model_type == ModelType.LIGHTGBM:
+        with _staged_artifact(_export_path(path, "_lgb.txt")) as staged:
+            model.booster_.save_model(str(staged))
+        importances = dict(zip(model.booster_.feature_name(), model.feature_importances_.tolist(), strict=True))
+        _save_json(importances, _export_path(path, "_importances.json"))
+
+
+class ArtifactResponse(FileResponse):
+    """Keep FileResponse's stat, range handling and reads on the same version."""
+
+    async def __call__(self, scope, receive, send):
+        with tempfile.TemporaryDirectory() as directory:
+            snapshot = Path(directory) / Path(self.path).name
+            try:
+                os.link(self.path, snapshot)
+            except OSError:
+                # The model volume and the temporary directory may be on different devices.
+                await run_in_threadpool(shutil.copy2, self.path, snapshot)
+            self.path = snapshot
+            await super().__call__(scope, receive, send)
 
 
 class LatencyPredictor:
@@ -343,19 +408,8 @@ class LatencyPredictor:
         return noqueue_samples, queued_samples
 
     def _prepare_features_for_ensemble(self, df: pd.DataFrame, model_type: str, queue_regime: str) -> pd.DataFrame:
-        """Prepare features for ensemble sub-models.
-
-        Args:
-            df: DataFrame with raw features
-            model_type: 'ttft' or 'tpot'
-            queue_regime: 'noqueue' or 'queued'
-        Returns:
-            DataFrame with engineered features, with queue columns dropped for noqueue regime
-        """
-        features = self._prepare_features_with_interaction(df, model_type)
-        if queue_regime == "noqueue":
-            features = features.drop(columns=["is_queued", "num_request_waiting"], errors="ignore")
-        return features
+        prepared = self._prepare_features_with_interaction(df, model_type)
+        return prepared[feature_columns(model_type, settings, noqueue=queue_regime == "noqueue")]
 
     def _store_descaled_coefficients(self, model, scaler, feature_names, model_name):
         """
@@ -389,78 +443,7 @@ class LatencyPredictor:
             return None
 
     def _prepare_features_with_interaction(self, df: pd.DataFrame, model_type: str) -> pd.DataFrame:
-        """
-        Prepare features with interaction terms for better model learning.
-        Args:
-            df: DataFrame with raw features
-            model_type: 'ttft' or 'tpot'
-        Returns:
-            DataFrame with engineered features including interactions
-        """
-        # Encode pod_type as categorical (common for both TTFT and TPOT)
-        # Convert to categorical with known categories for consistent encoding
-        if "pod_type" in df.columns:
-            df["pod_type"] = df["pod_type"].fillna("")  # Handle NaN
-            df["pod_type_cat"] = pd.Categorical(
-                df["pod_type"],
-                categories=["", "prefill", "decode"],  # '' = monolithic, prefill, decode
-                ordered=False,
-            )
-        else:
-            # If pod_type column doesn't exist, create it as empty (monolithic)
-            df["pod_type_cat"] = pd.Categorical([""] * len(df), categories=["", "prefill", "decode"], ordered=False)
-
-        # Binary feature: gives the tree a clean signal to partition idle vs queued
-        df["is_queued"] = (df["num_request_waiting"] > 0).astype(int)
-
-        # Token-in-flight columns: populate if present/enabled, else zero-fill for safety
-        tif_cols = []
-        if settings.ENABLE_TOKEN_IN_FLIGHT_FEATURES:
-            if "prefill_tokens_in_flight" not in df.columns:
-                df["prefill_tokens_in_flight"] = 0
-            if "decode_tokens_in_flight" not in df.columns:
-                df["decode_tokens_in_flight"] = 0
-            tif_cols = ["prefill_tokens_in_flight", "decode_tokens_in_flight"]
-
-        if model_type == "ttft":
-            # Encoder columns (multimodal, TTFT-only): populate if present/enabled,
-            # else zero-fill for safety. Gated so old models without these columns
-            # keep predicting until their first retrain.
-            enc_cols = []
-            if settings.ENABLE_ENCODER_FEATURES:
-                for col in ("encoder_matched_size", "encoder_input_size"):
-                    if col not in df.columns:
-                        df[col] = 0
-                enc_cols = ["encoder_matched_size", "encoder_input_size"]
-
-            # Create interaction: prefix score * input length
-            # This captures that prefix caching benefit scales with input size
-            df["effective_input_tokens"] = (1 - df["prefix_cache_score"]) * (df["input_token_length"])
-            df["prefill_score_bucket"] = (
-                (df["prefix_cache_score"].clip(0, 1) * self.prefix_buckets)
-                .astype(int)
-                .clip(upper=self.prefix_buckets - 1)
-            )
-
-            # make it categorical for tree models (safe for LGB, XGB with enable_categorical)
-            df["prefill_score_bucket"] = pd.Categorical(
-                df["prefill_score_bucket"], categories=[0, 1, 2, 3], ordered=True
-            )
-
-            feature_cols = (
-                ["is_queued", "kv_cache_percentage", "input_token_length", "num_request_waiting", "num_request_running"]
-                + tif_cols
-                + enc_cols
-                + ["prefix_cache_score", "effective_input_tokens", "prefill_score_bucket", "pod_type_cat"]
-            )
-            return df[feature_cols]
-        else:  # tpot
-            feature_cols = (
-                ["is_queued", "kv_cache_percentage", "input_token_length", "num_request_waiting", "num_request_running"]
-                + tif_cols
-                + ["num_tokens_generated", "pod_type_cat"]
-            )
-            return df[feature_cols]
+        return prepare_features(df, model_type, settings, self.prefix_buckets)
 
     def shutdown(self):
         """Signal the training thread to exit and join it."""
@@ -531,40 +514,7 @@ class LatencyPredictor:
 
             elif self.model_type == ModelType.XGBOOST:  # XGBoost with quantile regression
                 if model_name == "ttft":
-                    # enforce your TTFT feature order (including pod_type_cat)
-                    _tif = (
-                        ["prefill_tokens_in_flight", "decode_tokens_in_flight"]
-                        if settings.ENABLE_TOKEN_IN_FLIGHT_FEATURES
-                        else []
-                    )
-                    _enc = ["encoder_matched_size", "encoder_input_size"] if settings.ENABLE_ENCODER_FEATURES else []
-                    if drop_queue_features:
-                        ttft_order = (
-                            ["kv_cache_percentage", "input_token_length", "num_request_running"]
-                            + _tif
-                            + _enc
-                            + ["prefix_cache_score", "effective_input_tokens", "prefill_score_bucket", "pod_type_cat"]
-                        )
-                    else:
-                        ttft_order = (
-                            [
-                                "is_queued",
-                                "kv_cache_percentage",
-                                "input_token_length",
-                                "num_request_waiting",
-                                "num_request_running",
-                            ]
-                            + _tif
-                            + _enc
-                            + ["prefix_cache_score", "effective_input_tokens", "prefill_score_bucket", "pod_type_cat"]
-                        )
-                    if list(features.columns) != ttft_order:
-                        try:
-                            features = features[ttft_order]
-                        except Exception:
-                            raise ValueError(
-                                f"TTFT features must be exactly {ttft_order}; got {list(features.columns)}"
-                            )
+                    features = features[feature_columns("ttft", settings, noqueue=drop_queue_features)]
 
                     # ---- (A) Build a warm-start stump that must split on prefill_score_bucket ----
                     # Train on the SAME full feature set, but freeze all other features to constants,
@@ -613,36 +563,7 @@ class LatencyPredictor:
                     return model
 
                 elif model_name == "tpot":
-                    _tif = (
-                        ["prefill_tokens_in_flight", "decode_tokens_in_flight"]
-                        if settings.ENABLE_TOKEN_IN_FLIGHT_FEATURES
-                        else []
-                    )
-                    if drop_queue_features:
-                        tpot_order = (
-                            ["kv_cache_percentage", "input_token_length", "num_request_running"]
-                            + _tif
-                            + ["num_tokens_generated", "pod_type_cat"]
-                        )
-                    else:
-                        tpot_order = (
-                            [
-                                "is_queued",
-                                "kv_cache_percentage",
-                                "input_token_length",
-                                "num_request_waiting",
-                                "num_request_running",
-                            ]
-                            + _tif
-                            + ["num_tokens_generated", "pod_type_cat"]
-                        )
-                    if list(features.columns) != tpot_order:
-                        try:
-                            features = features[tpot_order]
-                        except Exception as _:
-                            raise ValueError(
-                                f"TPOT features must be exactly {tpot_order}; got {list(features.columns)}"
-                            )
+                    features = features[feature_columns("tpot", settings, noqueue=drop_queue_features)]
                 xgb_params = {
                     "n_estimators": 200,  # Number of trees to build (moderate value for balanced accuracy and speed)
                     "max_depth": 6,  # Depth of trees; 6 is typically a sweet spot balancing bias/variance
@@ -712,7 +633,7 @@ class LatencyPredictor:
         """
         try:
             clean_metrics = self._drop_timestamp(test_data)
-            df_raw = pd.DataFrame(clean_metrics).dropna()
+            df_raw = training_frame(clean_metrics, model_name, settings)
             df_raw = df_raw[df_raw[target_col] > 0]
 
             if len(df_raw) < 2:
@@ -720,61 +641,16 @@ class LatencyPredictor:
 
             df_features = self._prepare_features_with_interaction(df_raw.copy(), model_type=model_name)
 
-            _tif = (
-                ["prefill_tokens_in_flight", "decode_tokens_in_flight"]
-                if settings.ENABLE_TOKEN_IN_FLIGHT_FEATURES
-                else []
-            )
-            if model_name == "ttft":
-                _enc = ["encoder_matched_size", "encoder_input_size"] if settings.ENABLE_ENCODER_FEATURES else []
-                if self.model_type == ModelType.BAYESIAN_RIDGE:
-                    feature_cols = (
-                        [
-                            "is_queued",
-                            "kv_cache_percentage",
-                            "input_token_length",
-                            "num_request_waiting",
-                            "num_request_running",
-                        ]
-                        + _tif
-                        + _enc
-                        + ["prefix_cache_score", "effective_input_tokens", "pod_type_cat"]
-                    )
-                else:
-                    feature_cols = (
-                        [
-                            "is_queued",
-                            "kv_cache_percentage",
-                            "input_token_length",
-                            "num_request_waiting",
-                            "num_request_running",
-                        ]
-                        + _tif
-                        + _enc
-                        + ["prefix_cache_score", "effective_input_tokens", "prefill_score_bucket", "pod_type_cat"]
-                    )
-            else:
-                feature_cols = (
-                    [
-                        "is_queued",
-                        "kv_cache_percentage",
-                        "input_token_length",
-                        "num_request_waiting",
-                        "num_request_running",
-                    ]
-                    + _tif
-                    + ["num_tokens_generated", "pod_type_cat"]
-                )
-
-            X = df_features[feature_cols]
+            X = df_features
 
             if self.model_type == ModelType.BAYESIAN_RIDGE and scaler is not None:
+                X = X.drop(columns=["prefill_score_bucket"], errors="ignore")
                 if "pod_type_cat" in X.columns:
                     X = pd.get_dummies(X, columns=["pod_type_cat"], prefix="pod_type", drop_first=False)
-                X = scaler.transform(X)
+                X = scaler.transform(align_features(X, model, scaler))
 
             y_true = df_raw[target_col].values
-            y_pred = model.predict(X)
+            y_pred = model.predict(align_features(X, model) if scaler is None else X)
 
             if self.objective_type == ObjectiveType.MEAN:
                 mae = float(np.mean(np.abs(y_true - y_pred)))
@@ -802,37 +678,9 @@ class LatencyPredictor:
         """Creates and trains a simple default model with initial priors."""
         try:
             logging.info(f"Creating default '{model_type}' model with priors.")
-            if model_type == "ttft":
-                features = pd.DataFrame(
-                    {
-                        "kv_cache_percentage": [0.0],
-                        "input_token_length": [1],
-                        "num_request_waiting": [0],
-                        "num_request_running": [0],
-                        "prefill_tokens_in_flight": [0],
-                        "decode_tokens_in_flight": [0],
-                        "encoder_matched_size": [0],
-                        "encoder_input_size": [0],
-                        "prefix_cache_score": [0.0],
-                    }
-                )
-                features = self._prepare_features_with_interaction(features, "ttft")
-                target = pd.Series([10.0])
-
-            else:
-                features = pd.DataFrame(
-                    {
-                        "kv_cache_percentage": [0.0],
-                        "input_token_length": [1],
-                        "num_request_waiting": [0],
-                        "num_request_running": [0],
-                        "prefill_tokens_in_flight": [0],
-                        "decode_tokens_in_flight": [0],
-                        "num_tokens_generated": [1],
-                    }
-                )
-                features = self._prepare_features_with_interaction(features, "tpot")
-                target = pd.Series([10.0])
+            ttft, tpot = raw_frames([{"input_token_length": 1, "num_tokens_generated": 1}], settings)
+            features = self._prepare_features_with_interaction(ttft if model_type == "ttft" else tpot, model_type)
+            target = pd.Series([10.0])
             return self._train_model_with_scaling(features, target, model_name=model_type)
         except Exception as e:
             logging.error(f"Error creating default model for {model_type}: {e}", exc_info=True)
@@ -857,48 +705,12 @@ class LatencyPredictor:
             # Train TTFT
             if ttft_snap:
                 clean_ttft = self._drop_timestamp(ttft_snap)
-                raw_ttft = pd.DataFrame(clean_ttft).dropna()
+                raw_ttft = training_frame(clean_ttft, "ttft", settings)
                 raw_ttft = raw_ttft[raw_ttft["actual_ttft_ms"] > 0]
                 df_ttft = self._prepare_features_with_interaction(raw_ttft.copy(), model_type="ttft")
                 print(f"TTFT training data size: {len(df_ttft)} with sample data: {df_ttft.columns.tolist()}")
                 if len(df_ttft) >= settings.MIN_SAMPLES_FOR_RETRAIN:
-                    # Updated TTFT features to include prefix_cache_score and pod_type_cat
-                    _tif = (
-                        ["prefill_tokens_in_flight", "decode_tokens_in_flight"]
-                        if settings.ENABLE_TOKEN_IN_FLIGHT_FEATURES
-                        else []
-                    )
-                    _enc = ["encoder_matched_size", "encoder_input_size"] if settings.ENABLE_ENCODER_FEATURES else []
-                    ttft_feature_cols_tree = (
-                        [
-                            "is_queued",
-                            "kv_cache_percentage",
-                            "input_token_length",
-                            "num_request_waiting",
-                            "num_request_running",
-                        ]
-                        + _tif
-                        + _enc
-                        + ["prefix_cache_score", "effective_input_tokens", "prefill_score_bucket", "pod_type_cat"]
-                    )
-                    ttft_feature_cols_br = (
-                        [
-                            "is_queued",
-                            "kv_cache_percentage",
-                            "input_token_length",
-                            "num_request_waiting",
-                            "num_request_running",
-                        ]
-                        + _tif
-                        + _enc
-                        + ["prefix_cache_score", "effective_input_tokens"]
-                    )
-
-                    # Build X_ttft for all model types, then trim for BR
-                    X_ttft = df_ttft[ttft_feature_cols_tree]
-                    if self.model_type == ModelType.BAYESIAN_RIDGE:
-                        # For Bayesian Ridge, drop categorical features (handled by one-hot encoding in _train_model_with_scaling)
-                        X_ttft = df_ttft  # Use full df_ttft which will be processed by _train_model_with_scaling
+                    X_ttft = df_ttft
 
                     y_ttft = raw_ttft["actual_ttft_ms"]
 
@@ -966,7 +778,7 @@ class LatencyPredictor:
             # Train TPOT
             if tpot_snap:
                 clean_tpot = self._drop_timestamp(tpot_snap)
-                df_tpot = pd.DataFrame(clean_tpot).dropna()
+                df_tpot = training_frame(clean_tpot, "tpot", settings)
                 df_tpot = df_tpot[df_tpot["actual_tpot_ms"] > 0]
                 if settings.TPOT_ZERO_TOKEN_COUNT:
                     df_tpot["num_tokens_generated"] = 0
@@ -1044,7 +856,7 @@ class LatencyPredictor:
                         ]:
                             try:
                                 clean = self._drop_timestamp(samples)
-                                raw = pd.DataFrame(clean).dropna()
+                                raw = training_frame(clean, model_name, settings)
                                 raw = raw[raw[target_col] > 0]
                                 X = self._prepare_features_for_ensemble(raw.copy(), model_name, regime)
                                 y = raw[target_col]
@@ -1092,7 +904,7 @@ class LatencyPredictor:
 
                     # Store descaled coefficients for Bayesian Ridge
                     if self.model_type == ModelType.BAYESIAN_RIDGE:
-                        ttft_features = ttft_feature_cols_br  # no 'prefill_score_bucket' for BR
+                        ttft_features = list(new_ttft_scaler.feature_names_in_)
                         self.ttft_coefficients = self._store_descaled_coefficients(
                             new_ttft_model, new_ttft_scaler, ttft_features, "TTFT"
                         )
@@ -1104,13 +916,7 @@ class LatencyPredictor:
 
                     # Store descaled coefficients for Bayesian Ridge
                     if self.model_type == ModelType.BAYESIAN_RIDGE:
-                        tpot_features = [
-                            "kv_cache_percentage",
-                            "input_token_length",
-                            "num_request_waiting",
-                            "num_request_running",
-                            "num_tokens_generated",
-                        ]
+                        tpot_features = list(new_tpot_scaler.feature_names_in_)
                         self.tpot_coefficients = self._store_descaled_coefficients(
                             new_tpot_model, new_tpot_scaler, tpot_features, "TPOT"
                         )
@@ -1137,69 +943,26 @@ class LatencyPredictor:
             with self.lock:
                 if not self.is_ready:
                     raise HTTPException(status_code=503, detail="Models not ready")
-                required = [
-                    "kv_cache_percentage",
-                    "input_token_length",
-                    "num_request_waiting",
-                    "num_request_running",
-                    "num_tokens_generated",
-                    "prefix_cache_score",
-                ]
+                required = required_numeric_fields(pb.PredictionRequest.DESCRIPTOR)
                 for f in required:
                     if f not in features:
                         raise ValueError(f"Missing required feature: {f}")
                     if not isinstance(features[f], int | float):
                         raise ValueError(f"Invalid type for feature {f}: expected number")
-                features.setdefault("prefill_tokens_in_flight", 0)
-                features.setdefault("decode_tokens_in_flight", 0)
-                features.setdefault("encoder_matched_size", 0)
-                features.setdefault("encoder_input_size", 0)
-
-                ttft_cols = [
-                    "kv_cache_percentage",
-                    "input_token_length",
-                    "num_request_waiting",
-                    "num_request_running",
-                    "prefill_tokens_in_flight",
-                    "decode_tokens_in_flight",
-                    "encoder_matched_size",
-                    "encoder_input_size",
-                    "prefix_cache_score",
-                ]
-                tpot_cols = [
-                    "kv_cache_percentage",
-                    "input_token_length",
-                    "num_request_waiting",
-                    "num_request_running",
-                    "prefill_tokens_in_flight",
-                    "decode_tokens_in_flight",
-                    "num_tokens_generated",
-                ]
-                # Create DataFrames for predictions
-                df_ttft = pd.DataFrame([{col: features[col] for col in ttft_cols}])
-                # Add pod_type if present (otherwise _prepare_features_with_interaction will default to '')
-                if "pod_type" in features:
-                    df_ttft["pod_type"] = features["pod_type"]
-                # Add interaction term for TTFT (includes pod_type encoding)
-                df_ttft = self._prepare_features_with_interaction(df_ttft, model_type="ttft")
-
-                df_tpot = pd.DataFrame([{col: features[col] for col in tpot_cols}])
-                # Add pod_type if present
-                if "pod_type" in features:
-                    df_tpot["pod_type"] = features["pod_type"]
-                # Add pod_type encoding for TPOT
-                df_tpot = self._prepare_features_with_interaction(df_tpot, model_type="tpot")
+                df_ttft, df_tpot = raw_frames([features], settings)
+                df_ttft = self._prepare_features_with_interaction(df_ttft, "ttft")
+                df_tpot = self._prepare_features_with_interaction(df_tpot, "tpot")
 
                 if self.model_type == ModelType.BAYESIAN_RIDGE:
                     # Use scaling for Bayesian Ridge - drop categorical bucket, one-hot encode pod_type
                     df_ttft = df_ttft.drop(columns=["prefill_score_bucket"], errors="ignore")
                     if "pod_type_cat" in df_ttft.columns:
                         df_ttft = pd.get_dummies(df_ttft, columns=["pod_type_cat"], prefix="pod_type", drop_first=False)
-                    ttft_scaled = self.ttft_scaler.transform(df_ttft)
+                    ttft_scaled = self.ttft_scaler.transform(align_features(df_ttft, self.ttft_model, self.ttft_scaler))
 
                     if "pod_type_cat" in df_tpot.columns:
                         df_tpot = pd.get_dummies(df_tpot, columns=["pod_type_cat"], prefix="pod_type", drop_first=False)
-                    tpot_scaled = self.tpot_scaler.transform(df_tpot)
+                    tpot_scaled = self.tpot_scaler.transform(align_features(df_tpot, self.tpot_model, self.tpot_scaler))
 
                     ttft_pred_mean, ttft_std = self.ttft_model.predict(ttft_scaled, return_std=True)
                     tpot_pred_mean, tpot_std = self.tpot_model.predict(tpot_scaled, return_std=True)
@@ -1215,8 +978,8 @@ class LatencyPredictor:
 
                 elif self.model_type == ModelType.XGBOOST:
                     # XGBoost quantile regression directly predicts the quantile
-                    ttft_pred = self.ttft_model.predict(df_ttft)
-                    tpot_pred = self.tpot_model.predict(df_tpot)
+                    ttft_pred = self.ttft_model.predict(align_features(df_ttft, self.ttft_model))
+                    tpot_pred = self.tpot_model.predict(align_features(df_tpot, self.tpot_model))
 
                     # For XGBoost quantile regression, uncertainty estimation is more complex
                     ttft_std = ttft_pred[0] * 0.1  # 10% of prediction as uncertainty estimate
@@ -1226,8 +989,8 @@ class LatencyPredictor:
 
                 else:  # LightGBM with quantile regression
                     # LightGBM quantile regression directly predicts the quantile
-                    ttft_pred = self.ttft_model.predict(df_ttft)
-                    tpot_pred = self.tpot_model.predict(df_tpot)
+                    ttft_pred = self.ttft_model.predict(align_features(df_ttft, self.ttft_model))
+                    tpot_pred = self.tpot_model.predict(align_features(df_tpot, self.tpot_model))
 
                     # For LightGBM quantile regression, use a similar uncertainty estimate as XGBoost
                     ttft_std = ttft_pred[0] * 0.1  # 10% of prediction as uncertainty estimate
@@ -1246,16 +1009,7 @@ class LatencyPredictor:
 
     def add_training_sample(self, sample: dict):
         try:
-            required = [
-                "kv_cache_percentage",
-                "actual_ttft_ms",
-                "actual_tpot_ms",
-                "num_tokens_generated",
-                "input_token_length",
-                "num_request_waiting",
-                "num_request_running",
-                "prefix_cache_score",
-            ]
+            required = required_numeric_fields(pb.TrainingEntry.DESCRIPTOR)
             for field in required:
                 if field not in sample or not isinstance(sample[field], int | float):
                     logging.warning(f"Invalid sample field: {field}")
@@ -1299,108 +1053,28 @@ class LatencyPredictor:
                     # log & continue on individual failures
                     logging.exception("Failed to add one sample in bulk ingestion")
 
-    # Update the _save_models_unlocked method to handle LightGBM model exports
     def _save_models_unlocked(self):
+        paths = _get_model_paths()
         try:
-            if self.ttft_model:
-                os.makedirs(os.path.dirname(settings.TTFT_MODEL_PATH), exist_ok=True)
-                joblib.dump(self.ttft_model, settings.TTFT_MODEL_PATH)
-                logging.info("TTFT model saved.")
-
-                # Save model-specific exports
-                if self.model_type == ModelType.XGBOOST:
+            for target in ("ttft", "tpot"):
+                model = getattr(self, f"{target}_model")
+                if model is not None:
+                    _save_joblib(model, paths[target])
                     try:
-                        booster = self.ttft_model.get_booster()
-                        raw_trees = booster.get_dump(dump_format="json")
-                        trees = [json.loads(t) for t in raw_trees]
+                        _export_tree_model(model, self.model_type, paths[target])
+                    except Exception:
+                        logging.exception("Error exporting %s %s", target, self.model_type)
+                scaler = getattr(self, f"{target}_scaler")
+                if self.model_type == ModelType.BAYESIAN_RIDGE and scaler is not None:
+                    _save_joblib(scaler, paths[f"{target}_scaler"])
 
-                        ttft_json_path = settings.TTFT_MODEL_PATH.replace(".joblib", "_trees.json")
-                        with open(ttft_json_path, "w") as f:
-                            json.dump(trees, f, indent=2)
-                        logging.info(f"TTFT XGBoost trees saved to {ttft_json_path}")
-                    except Exception as e:
-                        logging.error(f"Error saving TTFT XGBoost trees: {e}", exc_info=True)
-
-                elif self.model_type == ModelType.LIGHTGBM:
-                    try:
-                        # Save LightGBM model as text format
-                        ttft_txt_path = settings.TTFT_MODEL_PATH.replace(".joblib", "_lgb.txt")
-                        self.ttft_model.booster_.save_model(ttft_txt_path)
-
-                        # Save feature importances as JSON
-                        feature_names = self.ttft_model.booster_.feature_name()
-                        importances = dict(zip(feature_names, self.ttft_model.feature_importances_))
-
-                        ttft_imp_path = settings.TTFT_MODEL_PATH.replace(".joblib", "_importances.json")
-                        with open(ttft_imp_path, "w") as f:
-                            json.dump(importances, f, indent=2)
-
-                        logging.info(f"TTFT LightGBM model saved to {ttft_txt_path}")
-                        logging.info(f"TTFT LightGBM importances saved to {ttft_imp_path}")
-                    except Exception as e:
-                        logging.error(f"Error saving TTFT LightGBM exports: {e}", exc_info=True)
-
-            if self.ttft_scaler and self.model_type == ModelType.BAYESIAN_RIDGE:
-                os.makedirs(os.path.dirname(settings.TTFT_SCALER_PATH), exist_ok=True)
-                joblib.dump(self.ttft_scaler, settings.TTFT_SCALER_PATH)
-                logging.info("TTFT scaler saved.")
-
-            if self.tpot_model:
-                os.makedirs(os.path.dirname(settings.TPOT_MODEL_PATH), exist_ok=True)
-                joblib.dump(self.tpot_model, settings.TPOT_MODEL_PATH)
-                logging.info("TPOT model saved.")
-
-                # Save model-specific exports
-                if self.model_type == ModelType.XGBOOST:
-                    try:
-                        booster = self.tpot_model.get_booster()
-                        raw_trees = booster.get_dump(dump_format="json")
-                        trees = [json.loads(t) for t in raw_trees]
-
-                        tpot_json_path = settings.TPOT_MODEL_PATH.replace(".joblib", "_trees.json")
-                        with open(tpot_json_path, "w") as f:
-                            json.dump(trees, f, indent=2)
-                        logging.info(f"TPOT XGBoost trees saved to {tpot_json_path}")
-                    except Exception as e:
-                        logging.error(f"Error saving TPOT XGBoost trees: {e}", exc_info=True)
-
-                elif self.model_type == ModelType.LIGHTGBM:
-                    try:
-                        # Save LightGBM model as text format
-                        tpot_txt_path = settings.TPOT_MODEL_PATH.replace(".joblib", "_lgb.txt")
-                        self.tpot_model.booster_.save_model(tpot_txt_path)
-
-                        # Save feature importances as JSON
-                        feature_names = self.tpot_model.booster_.feature_name()
-                        importances = dict(zip(feature_names, self.tpot_model.feature_importances_))
-
-                        tpot_imp_path = settings.TPOT_MODEL_PATH.replace(".joblib", "_importances.json")
-                        with open(tpot_imp_path, "w") as f:
-                            json.dump(importances, f, indent=2)
-
-                        logging.info(f"TPOT LightGBM model saved to {tpot_txt_path}")
-                        logging.info(f"TPOT LightGBM importances saved to {tpot_imp_path}")
-                    except Exception as e:
-                        logging.error(f"Error saving TPOT LightGBM exports: {e}", exc_info=True)
-
-            if self.tpot_scaler and self.model_type == ModelType.BAYESIAN_RIDGE:
-                os.makedirs(os.path.dirname(settings.TPOT_SCALER_PATH), exist_ok=True)
-                joblib.dump(self.tpot_scaler, settings.TPOT_SCALER_PATH)
-                logging.info("TPOT scaler saved.")
-
-            # Save gated ensemble models (2 files instead of 8)
             if self.ensemble_active:
-                for gated, path, name in [
-                    (self.ttft_gated, settings.TTFT_GATED_MODEL_PATH, "TTFT gated"),
-                    (self.tpot_gated, settings.TPOT_GATED_MODEL_PATH, "TPOT gated"),
-                ]:
-                    if gated:
-                        os.makedirs(os.path.dirname(path), exist_ok=True)
-                        joblib.dump(gated, path)
-                        logging.info(f"{name} ensemble model saved.")
-
-        except Exception as e:
-            logging.error(f"Error saving models: {e}", exc_info=True)
+                for name in ("ttft_gated", "tpot_gated"):
+                    gated = getattr(self, name)
+                    if gated is not None:
+                        _save_joblib(gated, paths[name])
+        except Exception:
+            logging.exception("Error saving models")
 
     def flush_training_data(
         self, flush_training: bool = True, flush_test: bool = True, flush_metrics: bool = True, reason: str = None
@@ -1514,6 +1188,8 @@ class LatencyPredictor:
 
                 if not self.is_ready:
                     raise RuntimeError("Failed to initialize models/scalers")
+                validate_model_features(self.ttft_model, "ttft", settings, self.ttft_scaler)
+                validate_model_features(self.tpot_model, "tpot", settings, self.tpot_scaler)
         except Exception as e:
             logging.error(f"Critical error in load_models: {e}", exc_info=True)
             raise
@@ -1579,57 +1255,11 @@ class LatencyPredictor:
                     for f, imp in zip(names, imps):
                         lines.append(f'{prefix}_importance{{feature="{f}"}} {imp:.6f}')
 
+            ttft_feats = feature_columns("ttft", settings)
+            tpot_feats = feature_columns("tpot", settings)
             if self.model_type == ModelType.BAYESIAN_RIDGE:
-                ttft_feats = [
-                    "is_queued",
-                    "kv_cache_percentage",
-                    "input_token_length",
-                    "num_request_waiting",
-                    "num_request_running",
-                    "prefill_tokens_in_flight",
-                    "decode_tokens_in_flight",
-                    "encoder_matched_size",
-                    "encoder_input_size",
-                    "prefix_cache_score",
-                    "effective_input_tokens",
-                ]
-                tpot_feats = [
-                    "is_queued",
-                    "kv_cache_percentage",
-                    "input_token_length",
-                    "num_request_waiting",
-                    "num_request_running",
-                    "prefill_tokens_in_flight",
-                    "decode_tokens_in_flight",
-                    "num_tokens_generated",
-                ]
-            else:
-                ttft_feats = [
-                    "is_queued",
-                    "kv_cache_percentage",
-                    "input_token_length",
-                    "num_request_waiting",
-                    "num_request_running",
-                    "prefill_tokens_in_flight",
-                    "decode_tokens_in_flight",
-                    "encoder_matched_size",
-                    "encoder_input_size",
-                    "prefix_cache_score",
-                    "effective_input_tokens",
-                    "prefill_score_bucket",
-                    "pod_type_cat",
-                ]
-                tpot_feats = [
-                    "is_queued",
-                    "kv_cache_percentage",
-                    "input_token_length",
-                    "num_request_waiting",
-                    "num_request_running",
-                    "prefill_tokens_in_flight",
-                    "decode_tokens_in_flight",
-                    "num_tokens_generated",
-                    "pod_type_cat",
-                ]
+                ttft_feats = [name for name in (self.ttft_coefficients or {}) if name != "intercept"] or ttft_feats
+                tpot_feats = [name for name in (self.tpot_coefficients or {}) if name != "intercept"] or tpot_feats
             emit_metrics(ttft_model, self.ttft_coefficients, ttft_feats, "ttft")
             emit_metrics(tpot_model, self.tpot_coefficients, tpot_feats, "tpot")
 
@@ -1786,33 +1416,16 @@ predictor = LatencyPredictor()
 
 
 # --- Pydantic Models for API ---
-class TrainingEntry(BaseModel):
-    kv_cache_percentage: float = Field(..., ge=0.0, le=1.0)
-    input_token_length: int = Field(..., ge=0)
-    num_request_waiting: int = Field(..., ge=0)
-    num_request_running: int = Field(..., ge=0)
-    actual_ttft_ms: float = Field(..., ge=0.0)
-    actual_tpot_ms: float = Field(..., ge=0.0)
-    num_tokens_generated: int = Field(..., ge=0)
-    prefix_cache_score: float = Field(..., ge=0.0, le=1.0, description="Prefix cache hit ratio score (0.0 to 1.0)")
-    pod_type: str | None = Field(default="", description="Pod type: 'prefill', 'decode', or '' for monolithic")
-    prefill_tokens_in_flight: int = Field(default=0, ge=0)
-    decode_tokens_in_flight: int = Field(default=0, ge=0)
-    encoder_matched_size: int = Field(default=0, ge=0, description="Encoder cache matched size (multimodal)")
-    encoder_input_size: int = Field(default=0, ge=0, description="Encoder input size (multimodal)")
-    timestamp: datetime = Field(default_factory=lambda: datetime.now(UTC))
+TrainingEntry = request_model(pb.TrainingEntry, "TrainingEntry", __name__)
 
 
-class PredictionRequest(BaseModel):
-    kv_cache_percentage: float = Field(..., ge=0.0, le=1.0)
-    input_token_length: int = Field(..., ge=0)
-    num_request_waiting: int = Field(..., ge=0)
-    num_request_running: int = Field(..., ge=0)
-    num_tokens_generated: int = Field(..., ge=0)
-    prefix_cache_score: float = Field(..., ge=0.0, le=1.0, description="Prefix cache hit ratio score (0.0 to 1.0)")
-    pod_type: str | None = Field(default="", description="Pod type: 'prefill', 'decode', or '' for monolithic")
-    encoder_matched_size: int = Field(default=0, ge=0, description="Encoder cache matched size (multimodal)")
-    encoder_input_size: int = Field(default=0, ge=0, description="Encoder input size (multimodal)")
+# The training service's prediction endpoint ignores these training-only signals.
+PredictionRequest = request_model(
+    pb.PredictionRequest,
+    "PredictionRequest",
+    __name__,
+    exclude=("prefill_tokens_in_flight", "decode_tokens_in_flight"),
+)
 
 
 class PredictionResponse(BaseModel):
@@ -1953,7 +1566,7 @@ def export_models():
             info.size = len(data)
             info.mtime = int(time.time())
             tar.addfile(info, io.BytesIO(data))
-        meta_bytes = json.dumps(meta, indent=2).encode()
+        meta_bytes = marshal(from_dict(meta, pb.ModelExportMetadata()))
         meta_info = tarfile.TarInfo(name="metadata.json")
         meta_info.size = len(meta_bytes)
         meta_info.mtime = int(time.time())
@@ -2239,7 +1852,7 @@ async def download_model(model_name: str):
 
     # Return the file
     filename = f"{model_name}.joblib"
-    return FileResponse(model_path, media_type="application/octet-stream", filename=filename)
+    return ArtifactResponse(model_path, media_type="application/octet-stream", filename=filename)
 
 
 @app.get("/models/list")
@@ -2284,11 +1897,11 @@ async def ttft_lgb_txt():
     if not predictor.ttft_model:
         raise HTTPException(status_code=404, detail="TTFT model not available")
 
-    txt_path = settings.TTFT_MODEL_PATH.replace(".joblib", "_lgb.txt")
+    txt_path = _export_path(settings.TTFT_MODEL_PATH, "_lgb.txt")
     if not os.path.exists(txt_path):
         raise HTTPException(status_code=404, detail="TTFT LightGBM text model not found")
 
-    return FileResponse(txt_path, media_type="text/plain", filename="ttft_lgb_model.txt")
+    return ArtifactResponse(txt_path, media_type="text/plain", filename="ttft_lgb_model.txt")
 
 
 @app.get("/model/tpot/lgb/txt")
@@ -2302,11 +1915,11 @@ async def tpot_lgb_txt():
     if not predictor.tpot_model:
         raise HTTPException(status_code=404, detail="TPOT model not available")
 
-    txt_path = settings.TPOT_MODEL_PATH.replace(".joblib", "_lgb.txt")
+    txt_path = _export_path(settings.TPOT_MODEL_PATH, "_lgb.txt")
     if not os.path.exists(txt_path):
         raise HTTPException(status_code=404, detail="TPOT LightGBM text model not found")
 
-    return FileResponse(txt_path, media_type="text/plain", filename="tpot_lgb_model.txt")
+    return ArtifactResponse(txt_path, media_type="text/plain", filename="tpot_lgb_model.txt")
 
 
 @app.get("/model/ttft/lgb/importances")
@@ -2320,7 +1933,7 @@ async def ttft_lgb_importances():
     if not predictor.ttft_model:
         raise HTTPException(status_code=404, detail="TTFT model not available")
 
-    imp_path = settings.TTFT_MODEL_PATH.replace(".joblib", "_importances.json")
+    imp_path = _export_path(settings.TTFT_MODEL_PATH, "_importances.json")
     if not os.path.exists(imp_path):
         raise HTTPException(status_code=404, detail="TTFT LightGBM importances not found")
 
@@ -2341,7 +1954,7 @@ async def tpot_lgb_importances():
     if not predictor.tpot_model:
         raise HTTPException(status_code=404, detail="TPOT model not available")
 
-    imp_path = settings.TPOT_MODEL_PATH.replace(".joblib", "_importances.json")
+    imp_path = _export_path(settings.TPOT_MODEL_PATH, "_importances.json")
     if not os.path.exists(imp_path):
         raise HTTPException(status_code=404, detail="TPOT LightGBM importances not found")
 

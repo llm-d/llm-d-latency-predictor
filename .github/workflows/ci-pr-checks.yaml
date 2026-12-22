@@ -88,5 +88,22 @@ jobs:
       - name: Install test dependencies
         run: pip install -r tests/requirements.txt --quiet
 
+      - name: Install protoc 25.3
+        run: |
+          curl --fail --location --retry 3 --output "$RUNNER_TEMP/protoc.zip" \
+            https://github.com/protocolbuffers/protobuf/releases/download/v25.3/protoc-25.3-linux-x86_64.zip
+          echo "f853e691868d0557425ea290bf7ba6384eef2fa9b04c323afab49a770ba9da80  $RUNNER_TEMP/protoc.zip" | sha256sum --check
+          unzip -q "$RUNNER_TEMP/protoc.zip" -d "$RUNNER_TEMP/latency-protoc"
+          echo "PROTOC=$RUNNER_TEMP/latency-protoc/bin/protoc" >> "$GITHUB_ENV"
+
+      - name: Verify Python bindings and fixtures against the pinned Router commit
+        run: |
+          commit=$(jq -er '.commit | select(test("^[0-9a-f]{40}$"))' common/protocol/schema-source.json)
+          router="$RUNNER_TEMP/router-protocol"
+          git init --quiet "$router"
+          git -C "$router" fetch --depth=1 https://github.com/llm-d/llm-d-router.git "$commit"
+          git -C "$router" checkout FETCH_HEAD -- proto
+          make verify-proto ROUTER_PROTO_DIR="$router/proto"
+
       - name: Run unit tests
         run: python -m pytest -v
