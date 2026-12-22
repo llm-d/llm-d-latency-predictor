@@ -1310,15 +1310,7 @@ def test_dual_server_quantile_regression_learns_distribution_stress():
         for i in range(TRAIN_N)
     ]
 
-    # 3) Submit training data (with a couple retries)
-    for _ in range(3):
-        tr = requests.post(f"{TRAINING_URL}/add_training_data_bulk", json={"entries": entries}, timeout=60)
-        if tr.status_code == 202:
-            break
-        time.sleep(2)
-    assert tr.status_code == 202, f"training submit failed: {tr.status_code}"
-
-    _wait_for_retrain_and_reload()
+    _train_and_reload(entries)
 
     # 6) Build test set + expected quantiles
     kv_t = np.random.uniform(0.1, 0.9, size=TEST_N)
@@ -1395,16 +1387,37 @@ def test_dual_server_quantile_regression_learns_distribution_stress():
 _DEFAULT_MODEL_PREDICTION = 10.0  # _create_default_model trains on a single point with target=10.0
 
 
-def _wait_for_retrain_and_reload(max_wait_s: int = 120):
-    """Wait for publication after ingestion, including any active ensemble."""
+def _train_and_reload(entries, max_wait_s: int = 120):
+    """Wait for publication and a change in both predictions on the same inputs."""
+    probes = [
+        {key: value for key, value in row.items() if key not in ("actual_ttft_ms", "actual_tpot_ms")}
+        for row in entries[:8]
+    ]
+
+    def predictions():
+        response = requests.post(f"{PREDICTION_URL}/predict/bulk/strict", json={"requests": probes}, timeout=20)
+        response.raise_for_status()
+        rows = response.json()["predictions"]
+        assert len(rows) == len(probes)
+        values = {target: [row[target] for row in rows] for target in ("ttft_ms", "tpot_ms")}
+        assert all(value is not None and math.isfinite(value) for series in values.values() for value in series)
+        return values
 
     def versions():
         response = requests.get(f"{TRAINING_URL}/models/list", timeout=10)
         response.raise_for_status()
         return {name: info["last_modified"] for name, info in response.json()["models"].items() if info["exists"]}
 
-    # A retrained model can shrink or retain its exact size (e.g. Ridge).
+    # Capture both baselines before the trainer can consume this batch.
+    previous = predictions()
     before = versions()
+    for _ in range(3):
+        tr = requests.post(f"{TRAINING_URL}/add_training_data_bulk", json={"entries": entries}, timeout=60)
+        if tr.status_code == 202:
+            break
+        time.sleep(2)
+    assert tr.status_code == 202, f"training submit failed: {tr.status_code}"
+
     deadline = time.monotonic() + max_wait_s
     while time.monotonic() < deadline:
         time.sleep(1)
@@ -1414,9 +1427,15 @@ def _wait_for_retrain_and_reload(max_wait_s: int = 120):
             required.update(("ttft_gated", "tpot_gated"))
         if all(current.get(name) and current[name] != before.get(name) for name in required):
             response = requests.post(f"{PREDICTION_URL}/reload", timeout=20)
-            if response.status_code == 200 and response.json().get("loaded") and response.json().get("is_ready"):
-                return
-    pytest.fail(f"No fresh model loaded within {max_wait_s}s (initial timestamps={before})")
+            if response.status_code != 200:
+                continue
+            status = response.json()
+            if status.get("loaded") and status.get("is_ready"):
+                # A no-op reload can succeed, and synced only means at least one file changed.
+                observed = predictions()
+                if all(observed[key] != previous[key] for key in previous):
+                    return
+    pytest.fail(f"Both targets did not refresh within {max_wait_s}s (initial timestamps={before})")
 
 
 def test_tif_features_mean_learns_equation_stress():
@@ -1430,9 +1449,6 @@ def test_tif_features_mean_learns_equation_stress():
     After training + sync we predict at three TIF levels with all other
     features held constant.  The model must produce strictly increasing
     predictions as TIF grows (monotone in the learned coefficient).
-
-    Skips gracefully if the training server hasn't produced a real model yet
-    (i.e. the prediction server is still serving the 10ms default stub).
     """
     import numpy as np
 
@@ -1491,10 +1507,7 @@ def test_tif_features_mean_learns_equation_stress():
         for i in range(TRAIN_N)
     ]
 
-    tr = requests.post(f"{TRAINING_URL}/add_training_data_bulk", json={"entries": entries}, timeout=60)
-    assert tr.status_code == 202, f"Training submit failed: {tr.status_code}"
-
-    _wait_for_retrain_and_reload()
+    _train_and_reload(entries)
 
     # Predict at 3 TIF levels; all other features fixed
     tif_levels = [0, 5_000, 10_000]
@@ -1602,10 +1615,7 @@ def test_tif_features_quantile_learns_distribution_stress():
         for i in range(TRAIN_N)
     ]
 
-    tr = requests.post(f"{TRAINING_URL}/add_training_data_bulk", json={"entries": entries}, timeout=60)
-    assert tr.status_code == 202, f"Training submit failed: {tr.status_code}"
-
-    _wait_for_retrain_and_reload(MAX_WAIT_S)
+    _train_and_reload(entries, MAX_WAIT_S)
 
     # --- Monotone check: 3 TIF levels, fixed other features ---
     tif_levels = [0, 5_000, 10_000]
