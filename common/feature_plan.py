@@ -166,6 +166,12 @@ def validate_model_features(model, target: str, settings, scaler=None, noqueue: 
                 raise ValueError("Ridge model/scaler feature dimension mismatch")
         if np.shape(model.coef_) != (columns,):
             raise ValueError("Ridge coefficient dimension does not match its scaler")
+        if not np.isfinite(model.coef_).all() or not np.isfinite(model.intercept_):
+            raise ValueError("Non-finite Ridge coefficient or intercept")
+        if np.shape(model.sigma_) != (columns, columns) or not np.isfinite(model.sigma_).all():
+            raise ValueError("Invalid Ridge covariance matrix")
+        if not np.isfinite(model.alpha_) or model.alpha_ <= 0:
+            raise ValueError("Invalid Ridge noise precision")
         for values in (scaler.mean_, scaler.scale_):
             if np.shape(values) != (columns,) or not np.isfinite(values).all():
                 raise ValueError("Invalid Ridge scaler values or dimension")

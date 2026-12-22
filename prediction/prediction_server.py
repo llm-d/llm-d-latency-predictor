@@ -406,6 +406,8 @@ class LightweightPredictor:
             if self.model_type == ModelType.BAYESIAN_RIDGE:
                 new_ttft_scaler = joblib.load(settings.LOCAL_TTFT_SCALER_PATH)
                 new_tpot_scaler = joblib.load(settings.LOCAL_TPOT_SCALER_PATH)
+                if new_ttft_scaler is None or new_tpot_scaler is None:
+                    raise ValueError("Missing Ridge scaler")
 
             validate_model_features(new_ttft, "ttft", settings, new_ttft_scaler)
             validate_model_features(new_tpot, "tpot", settings, new_tpot_scaler)

@@ -252,9 +252,26 @@ def test_ridge_pair_dimensions_are_checked_before_activation(target, noqueue, mi
         validate_model_features(model, target, flags, scaler, noqueue=noqueue)
 
 
+@pytest.mark.parametrize("attribute,value", [("intercept_", np.inf), ("alpha_", 0.0), ("alpha_", np.nan)])
+def test_ridge_rejects_invalid_fitted_scalars(attribute, value):
+    model, scaler = ridge_pair("ttft", ts.settings)
+    setattr(model, attribute, value)
+    with pytest.raises(ValueError, match="Ridge"):
+        validate_model_features(model, "ttft", ts.settings, scaler)
+
+
 @pytest.mark.parametrize("warm", [False, True])
-@pytest.mark.parametrize("target", ["ttft", "tpot"])
-def test_ridge_dimension_failure_retains_serving_state(tmp_path, monkeypatch, ps, warm, target):
+@pytest.mark.parametrize(
+    "target,damage",
+    [
+        ("ttft", "dimension"),
+        ("tpot", "dimension"),
+        ("ttft", "nan_coef"),
+        ("tpot", "short_sigma"),
+        ("tpot", "null_scaler"),
+    ],
+)
+def test_invalid_ridge_reload_retains_serving_state(monkeypatch, ps, warm, target, damage):
     from sklearn.linear_model import BayesianRidge
 
     monkeypatch.setattr(ps.settings, "ENSEMBLE_MODE", False)
@@ -266,14 +283,27 @@ def test_ridge_dimension_failure_retains_serving_state(tmp_path, monkeypatch, ps
         model, scaler = ridge_pair(name, ps.settings)
         joblib.dump(model, getattr(ps.settings, f"LOCAL_{name.upper()}_MODEL_PATH"))
         joblib.dump(scaler, getattr(ps.settings, f"LOCAL_{name.upper()}_SCALER_PATH"))
+    if damage == "null_scaler":
+        # The old one-hot TPOT width matches the new raw width with in-flight columns enabled.
+        monkeypatch.setattr(ps.settings, "ENABLE_TOKEN_IN_FLIGHT_FEATURES", True)
     if warm:
         assert predictor.load_models()
     old_refs = (predictor.ttft_model, predictor.tpot_model, predictor.ttft_scaler, predictor.tpot_scaler)
     old_checksums = predictor._loaded_checksums.copy()
     old_time = predictor.last_load
     expected = predictor.predict(sample()) if warm else None
-    incompatible = BayesianRidge().fit(np.arange(12).reshape(6, 2), np.arange(6))
-    joblib.dump(incompatible, getattr(ps.settings, f"LOCAL_{target.upper()}_MODEL_PATH"))
+    path = getattr(ps.settings, f"LOCAL_{target.upper()}_MODEL_PATH")
+    if damage == "null_scaler":
+        joblib.dump(None, ps.settings.LOCAL_TPOT_SCALER_PATH)
+    else:
+        candidate = joblib.load(path)
+        if damage == "dimension":
+            candidate = BayesianRidge().fit(np.arange(12).reshape(6, 2), np.arange(6))
+        elif damage == "nan_coef":
+            candidate.coef_[0] = np.nan
+        else:
+            candidate.sigma_ = candidate.sigma_[:-1, :-1]
+        joblib.dump(candidate, path)
     assert predictor.load_models() is False
     assert all(
         a is b
@@ -296,7 +326,7 @@ def test_ridge_dimension_failure_retains_serving_state(tmp_path, monkeypatch, ps
 
 @pytest.mark.parametrize("target", ["ttft", "tpot"])
 @pytest.mark.parametrize("regime", ["noqueue", "queued"])
-@pytest.mark.parametrize("damage", ["dimension", "missing_model", "missing_scaler", "short_scale"])
+@pytest.mark.parametrize("damage", ["dimension", "missing_model", "missing_scaler", "short_scale", "nan_sigma"])
 def test_bad_ridge_gated_pair_falls_back_to_valid_single_models(tmp_path, monkeypatch, ps, target, regime, damage):
     from sklearn.linear_model import BayesianRidge
 
@@ -323,6 +353,8 @@ def test_bad_ridge_gated_pair_falls_back_to_valid_single_models(tmp_path, monkey
         setattr(gated, f"{regime}_model", None)
     elif damage == "missing_scaler":
         setattr(gated, f"{regime}_scaler", None)
+    elif damage == "nan_sigma":
+        getattr(gated, f"{regime}_model").sigma_[0, 0] = np.nan
     else:
         scaler = getattr(gated, f"{regime}_scaler")
         scaler.scale_ = scaler.scale_[:-1]
