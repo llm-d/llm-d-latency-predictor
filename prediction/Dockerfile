@@ -39,4 +39,6 @@ EXPOSE 8001
 # Number of worker processes — configurable via env var
 ENV UVICORN_WORKERS=8
 
-CMD ["sh", "-c", "uvicorn prediction.prediction_server:app --host 0.0.0.0 --port 8001 --workers $UVICORN_WORKERS"]
+# Create the model directories once, before any worker starts. uvicorn restarts a worker
+# that fails at startup forever, so the container would never exit on a bad path.
+CMD ["sh", "-c", "python -c 'from prediction.prediction_server import ModelSyncer; ModelSyncer()' && exec uvicorn prediction.prediction_server:app --host 0.0.0.0 --port 8001 --workers $UVICORN_WORKERS"]

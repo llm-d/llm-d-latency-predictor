@@ -881,7 +881,8 @@ class LightweightPredictor:
 # ---------------------------------------------------------------------------
 # Instantiate singletons (each uvicorn worker fork gets its own copy)
 # ---------------------------------------------------------------------------
-model_syncer = ModelSyncer()
+# Built in startup(): it creates the local model directories, which an import must not do.
+model_syncer: ModelSyncer | None = None
 predictor = LightweightPredictor()
 
 # FastAPI app
@@ -1188,7 +1189,9 @@ async def root():
 
 @app.on_event("startup")
 async def startup():
+    global model_syncer
     logging.info(f"Starting up (PID={os.getpid()})...")
+    model_syncer = ModelSyncer()
     # Initial sync & load — may fail if training server isn't up yet
     model_syncer.sync_models()
     predictor.load_models()
