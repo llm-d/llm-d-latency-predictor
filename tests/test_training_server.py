@@ -14,10 +14,12 @@
 import os
 from datetime import UTC, datetime
 
+import numpy as np
+import pandas as pd
 import pytest
 
 import training.training_server as ts
-from common.types import ObjectiveType
+from common.types import ModelType, ObjectiveType
 from training.training_server import LatencyPredictor, TrainingEntry
 
 
@@ -138,3 +140,70 @@ def test_train_and_test_metrics_with_timestamped_samples(configured_settings):
     assert ql is not None
     assert coverage is not None
     assert violation is not None
+
+
+def _ridge_frame(predictor: LatencyPredictor, samples: list[dict], target: str):
+    """Build the exact matrix the Bayesian Ridge scaler was fitted on."""
+    frame = predictor._prepare_features_with_interaction(pd.DataFrame(predictor._drop_timestamp(samples)), target)
+    frame = frame.drop(columns=["prefill_score_bucket"], errors="ignore")
+    return pd.get_dummies(frame, columns=["pod_type_cat"], prefix="pod_type", drop_first=False)
+
+
+@pytest.fixture()
+def ridge_settings(configured_settings, monkeypatch):
+    monkeypatch.setattr(ts.settings, "MODEL_TYPE", ModelType.BAYESIAN_RIDGE)
+    monkeypatch.setattr(ts.settings, "ENSEMBLE_MODE", False)
+    monkeypatch.setattr(ts.settings, "ENABLE_TOKEN_IN_FLIGHT_FEATURES", True)
+    return configured_settings
+
+
+def test_load_models_restores_ridge_coefficients_from_disk(ridge_settings):
+    """A restarted training server must publish the coefficients of the model it loaded, not zeros."""
+    samples = [_make_sample(i) for i in range(12)]
+    trainer = LatencyPredictor(ModelType.BAYESIAN_RIDGE)
+    for target in ("ttft", "tpot"):
+        model, scaler = trainer._train_model_with_scaling(
+            _ridge_frame(trainer, samples, target), pd.Series([s[f"actual_{target}_ms"] for s in samples]), target
+        )
+        setattr(trainer, f"{target}_model", model)
+        setattr(trainer, f"{target}_scaler", scaler)
+    trainer._save_models_unlocked()
+
+    restarted = LatencyPredictor(ModelType.BAYESIAN_RIDGE)
+    restarted.load_models()
+
+    metrics = restarted.get_metrics()
+    for target in ("ttft", "tpot"):
+        coefficients = getattr(restarted, f"{target}_coefficients")
+        assert coefficients is not None, f"{target} coefficients missing after load_models()"
+        scaler = getattr(restarted, f"{target}_scaler")
+        model = getattr(restarted, f"{target}_model")
+        names = list(scaler.feature_names_in_)
+        assert set(coefficients) == set(names) | {"intercept"}
+
+        frame = _ridge_frame(restarted, samples, target)[names].astype(float)
+        exported = coefficients["intercept"] + sum(frame[name] * coefficients[name] for name in names)
+        np.testing.assert_allclose(exported, model.predict(scaler.transform(frame)), rtol=1e-6)
+
+        assert f"{target}_intercept{{}} {coefficients['intercept']:.6f}" in metrics
+        for name in ("kv_cache_percentage", "num_request_running"):
+            assert f'{target}_coef{{feature="{name}"}} {coefficients[name]:.6f}' in metrics
+
+
+def test_load_models_publishes_default_ridge_model_coefficients(ridge_settings):
+    """With no saved model, the default model's intercept is published instead of 0."""
+    predictor = LatencyPredictor(ModelType.BAYESIAN_RIDGE)
+    predictor.load_models()
+
+    for target in ("ttft", "tpot"):
+        coefficients = getattr(predictor, f"{target}_coefficients")
+        assert coefficients is not None
+        assert coefficients["intercept"] == pytest.approx(10.0)
+    assert "ttft_intercept{} 10.000000" in predictor.get_metrics()
+
+
+def test_load_models_leaves_tree_models_without_coefficients(configured_settings):
+    predictor = LatencyPredictor(ModelType.XGBOOST)
+    predictor.load_models()
+    assert predictor.ttft_coefficients is None
+    assert predictor.tpot_coefficients is None

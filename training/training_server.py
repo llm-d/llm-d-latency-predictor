@@ -388,6 +388,26 @@ class LatencyPredictor:
             logging.error(f"Error storing descaled coefficients for {model_name}: {e}")
             return None
 
+    def _refresh_coefficients_unlocked(self):
+        """Derive the descaled Bayesian Ridge coefficients from the current models and scalers.
+
+        Names come from the columns each scaler was fitted on, so they line up with
+        model.coef_ whichever optional feature groups were enabled at train time.
+        """
+        if self.model_type != ModelType.BAYESIAN_RIDGE:
+            return
+        for name, model, scaler in (
+            ("ttft", self.ttft_model, self.ttft_scaler),
+            ("tpot", self.tpot_model, self.tpot_scaler),
+        ):
+            feature_names = getattr(scaler, "feature_names_in_", None)
+            coefficients = None
+            if feature_names is None or len(feature_names) != len(getattr(model, "coef_", ())):
+                logging.warning(f"Cannot derive {name.upper()} coefficients: scaler columns do not match the model")
+            else:
+                coefficients = self._store_descaled_coefficients(model, scaler, list(feature_names), name.upper())
+            setattr(self, f"{name}_coefficients", coefficients)
+
     def _prepare_features_with_interaction(self, df: pd.DataFrame, model_type: str) -> pd.DataFrame:
         """
         Prepare features with interaction terms for better model learning.
@@ -1514,6 +1534,10 @@ class LatencyPredictor:
 
                 if not self.is_ready:
                     raise RuntimeError("Failed to initialize models/scalers")
+
+                # train() only fills these after a retrain, so a model loaded from disk
+                # (or the default model) would publish zero coefficients until then.
+                self._refresh_coefficients_unlocked()
         except Exception as e:
             logging.error(f"Critical error in load_models: {e}", exc_info=True)
             raise
